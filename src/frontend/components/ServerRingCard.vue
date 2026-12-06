@@ -52,7 +52,6 @@
           class="metric-ring-chart metric-ring-chart-memory"
           :class="{ 'has-swap-ring': hasSwapData }"
           :style="getMemoryRingStyle(ramPercent, getUsageColor(ramPercent), swapPercent, getUsageColor(swapPercent))"
-          :title="memoryUsageTitle"
         >
           <span class="metric-ring-track"></span>
           <span class="metric-ring-progress"></span>
@@ -99,8 +98,8 @@
       <div class="server-card-network-row">
         <span class="server-card-network-label">{{ trans.totalTraffic }}</span>
         <span class="server-card-network-values server-card-total-values">
-          <span>↑ {{ totalTx }}</span>
           <span>↓ {{ totalRx }}</span>
+          <span>↑ {{ totalTx }}</span>
         </span>
       </div>
       <div v-if="sysConfig.show_tf" class="server-card-limit-section">
@@ -113,18 +112,28 @@
           <div v-else class="server-card-limit-fill" style="background-image: linear-gradient(to right, #00d4aa, #4da6ff, #ffb870, #f85149);">></div>
         </div>
       </div>
-      <div v-if="hasPingData" class="server-card-ping-row">
-        <span class="server-card-ping-chip" v-for="p in pingList" :key="p.label">
-          <span class="server-card-ping-label">{{ p.label }}</span>
-          <span class="server-card-ping-val" :style="{ color: getPingColor(p.value) }">{{ isPingValid(p.value) ? p.value + 'ms' : trans.timeout }}</span>
-        </span>
-      </div>
+      <ServerLatencyPanel
+        variant="ring"
+        :show-three-net-details="sysConfig.show_three_net_details"
+        :has-three-net-details="hasThreeNetDetails"
+        :three-net-details="threeNetDetails"
+        :show-ping-fallback="threeNetPanelCount > 0"
+        :has-ping-data="hasPingData"
+        :ping-list="pingList"
+        :timeout-text="trans.timeout"
+        :get-ping-color="getPingColor"
+        :get-loss-color="getLossColor"
+        :format-ping-value="formatPingValue"
+        :format-loss-value="formatLossValue"
+        :is-ping-valid="isPingValid"
+      />
     </div>
   </router-link>
 </template>
 
 <script setup>
 import OsIcon from './OsIcon.vue'
+import ServerLatencyPanel from './ServerLatencyPanel.vue'
 import { DEFAULT_SERVER_CARD_CONFIG, useServerCardData } from '../composables/useServerCardData'
 
 const props = defineProps({
@@ -165,7 +174,6 @@ const {
   expireDateTitle,
   loadAvg,
   ramUsageText,
-  memoryUsageTitle,
   diskUsageText,
   getUsageColor,
   getRingStyle,
@@ -173,8 +181,14 @@ const {
   roundedPercent,
   isPingValid,
   getPingColor,
+  getLossColor,
+  formatPingValue,
+  formatLossValue,
   pingList,
   hasPingData,
+  threeNetDetails,
+  hasThreeNetDetails,
+  threeNetPanelCount,
   getPublicAssetUrl,
   tagList,
   tagColorClass,

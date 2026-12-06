@@ -2,16 +2,65 @@ import { computed } from 'vue'
 import { formatBytes, getFlagRegionCode, isServerOnline } from '../utils/api'
 import { getPublicAssetUrl } from '../utils/config'
 import { currentLang, useTranslation } from '../utils/i18n'
-import { PING } from '../utils/constants'
-import { normalizeTimestamp, formatDateTime } from '../utils/time.js'
+import { getThreeNetPanelCount } from '../utils/themeOptions'
+import { LATENCY_WINDOW, PING } from '../utils/constants'
 import { formatBillingPrice } from '../utils/server.js'
 
 export const DEFAULT_SERVER_CARD_CONFIG = {
   show_price: true,
   show_expire: true,
   show_tf: true,
-  show_time: true,
+  show_three_net_details: true,
+  latency_window: {
+    points: LATENCY_WINDOW.POINTS,
+    hours: LATENCY_WINDOW.HOURS
+  },
   display_mode: 'bar'
+}
+
+// 首页三网面板的候选节点，按展示优先级排列；loss 末条为 false（后台设为 0）时跳过。
+const THREE_NET_DEFS = [
+  { key: 'ct', pingField: 'ping_ct', lossField: 'loss_ct', nameKey: 'custom_ct_name', labelKey: 'customCt', fallbackLabel: 'CT' },
+  { key: 'cu', pingField: 'ping_cu', lossField: 'loss_cu', nameKey: 'custom_cu_name', labelKey: 'customCu', fallbackLabel: 'CU' },
+  { key: 'cm', pingField: 'ping_cm', lossField: 'loss_cm', nameKey: 'custom_cm_name', labelKey: 'customCm', fallbackLabel: 'CM' },
+  { key: 'bd', pingField: 'ping_bd', lossField: 'loss_bd', nameKey: 'custom_bd_name', labelKey: null, fallbackLabel: 'BGP' },
+  { key: 'node_1', pingField: 'ping_node_1', lossField: 'loss_node_1', nameKey: 'node_1_name', labelKey: null, fallbackLabel: 'Node 1' },
+  { key: 'node_2', pingField: 'ping_node_2', lossField: 'loss_node_2', nameKey: 'node_2_name', labelKey: null, fallbackLabel: 'Node 2' },
+  { key: 'node_3', pingField: 'ping_node_3', lossField: 'loss_node_3', nameKey: 'node_3_name', labelKey: null, fallbackLabel: 'Node 3' },
+  { key: 'node_4', pingField: 'ping_node_4', lossField: 'loss_node_4', nameKey: 'node_4_name', labelKey: null, fallbackLabel: 'Node 4' }
+]
+
+const DEFAULT_THREE_NET_POINT_COUNT = LATENCY_WINDOW.POINTS
+
+const normalizeLatencyTimestamp = (value, fallback = 0) => {
+  const timestamp = Number(value)
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return fallback
+  return timestamp < 10000000000 ? timestamp * 1000 : timestamp
+}
+
+const normalizeProbeMetricValue = (value) => {
+  if (value === false || value === 'false') return false
+  if (value === null || value === undefined || value === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+
+const formatPercentValue = (value) => {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '--'
+  return `${Number.isInteger(number) ? number : number.toFixed(1)}%`
+}
+
+const trimFixed = (value, digits = 1) => {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return ''
+  return number.toFixed(digits).replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1')
+}
+
+const formatCount = (value) => {
+  const number = Number.parseInt(value, 10)
+  if (!Number.isFinite(number) || number < 0) return '0'
+  return number.toLocaleString('en-US')
 }
 
 export const getTrafficUsageBytes = (server) => {
@@ -120,6 +169,9 @@ export function useServerCardData(props) {
 
   const netInSpeed = computed(() => formatBytes(props.server.net_in_speed))
   const netOutSpeed = computed(() => formatBytes(props.server.net_out_speed))
+  const tcpConn = computed(() => formatCount(props.server.tcp_conn))
+  const udpConn = computed(() => formatCount(props.server.udp_conn))
+  const connPair = computed(() => `${tcpConn.value} / ${udpConn.value}`)
   const totalRx = computed(() => formatBytes(props.server.net_rx))
   const totalTx = computed(() => formatBytes(props.server.net_tx))
   const totalRxMonthly = computed(() => formatBytes(props.server.net_rx_monthly))
@@ -179,7 +231,7 @@ export function useServerCardData(props) {
     const hours = Math.floor((totalSeconds % 86400) / 3600)
     const minutes = Math.floor((totalSeconds % 3600) / 60)
     const seconds = totalSeconds % 60
-    const zh = currentLang.value === 'zh'
+    const zh = currentLang.value.startsWith('zh')
     const parts = []
 
     if (days > 0) parts.push(zh ? `${days}天` : `${days}d`)
@@ -195,22 +247,6 @@ export function useServerCardData(props) {
   const formatMetricUsage = (used, total) => `${formatBytes((Number(used) || 0) * 1024 * 1024)} / ${formatBytes((Number(total) || 0) * 1024 * 1024)}`
   const ramUsageText = computed(() => formatMetricUsage(props.server.ram_used, props.server.ram_total))
   const diskUsageText = computed(() => formatMetricUsage(props.server.disk_used, props.server.disk_total))
-
-  const dataTimeText = computed(() => {
-    const reportTimestamp = normalizeTimestamp(props.server.report_timestamp ?? props.server.last_updated)
-    if (!isOnline.value) return formatDateTime(reportTimestamp)
-
-    const displayTimestamp = normalizeTimestamp(
-      props.server.display_timestamp ?? props.server.sample_timestamp ?? props.server.timestamp ?? reportTimestamp
-    )
-    const sampleTimestamp = normalizeTimestamp(
-      props.server.sample_timestamp ?? props.server.timestamp ?? displayTimestamp
-    )
-    const lagSeconds = displayTimestamp && sampleTimestamp
-      ? Math.max(0, Math.floor((displayTimestamp - sampleTimestamp) / 1000))
-      : 0
-    return `${formatDateTime(sampleTimestamp)}${lagSeconds > 0 ? ` (+${lagSeconds}s)` : ''}`
-  })
 
   const isExpired = computed(() => {
     const expTime = new Date(props.server.expire_date).getTime()
@@ -236,11 +272,6 @@ export function useServerCardData(props) {
     '--swap-ring-color': swapColor
   })
 
-  const memoryUsageTitle = computed(() => hasSwapData.value
-    ? `RAM ${ramPercent.value.toFixed(1)}% · SWAP ${swapPercent.value.toFixed(1)}%`
-    : `RAM ${ramPercent.value.toFixed(1)}%`
-  )
-
   const roundedPercent = (value) => Math.round(clampPercent(value))
 
   const isPingValid = (ping) => {
@@ -258,15 +289,175 @@ export function useServerCardData(props) {
     if (!isPingValid(ping)) return 'var(--accent-red)'
     const val = parseInt(ping)
     if (val < PING.GOOD_THRESHOLD) return 'var(--accent-green)'
-    if (val < PING.WARNING_THRESHOLD) return 'var(--accent-yellow)'
+    if (val < PING.WARNING_THRESHOLD) return 'var(--accent-blue)'
+    if (val < PING.CRITICAL_THRESHOLD) return 'var(--accent-yellow)'
     return 'var(--accent-red)'
   }
+
+  const getLossColor = (loss) => {
+    const value = normalizeProbeMetricValue(loss)
+    if (value === null || value === false) return 'rgba(255, 255, 255, 0.08)'
+    if (value <= 0) return 'var(--accent-green)'
+    if (value < 5) return 'var(--accent-blue)'
+    if (value < 20) return 'var(--accent-yellow)'
+    return 'var(--accent-red)'
+  }
+
+  const formatPingValue = (value) => isPingValid(value) ? `${Math.round(Number(value))}ms` : trans.value.timeout
+  const formatLossValue = (value) => formatPercentValue(normalizeProbeMetricValue(value))
+  const noSampleText = computed(() => trans.value.noSamples)
+
+  const formatLatencyTimeText = (timestamp) => {
+    const startTs = normalizeLatencyTimestamp(timestamp, 0)
+    if (!startTs) return ''
+    const date = new Date(startTs)
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  }
+
+  const formatBucketTooltip = (timestamp, summary) => {
+    const timeText = formatLatencyTimeText(timestamp)
+    return timeText ? `${timeText} · ${summary}` : summary
+  }
+
+  const formatPingBucketSummary = (hasPing, ping, offline) => {
+    if (offline) return trans.value.offline
+    if (hasPing) return `${trimFixed(ping, 1)} ms`
+    return noSampleText.value
+  }
+
+  const formatLossBucketSummary = (hasLoss, loss, offline) => {
+    if (offline) return trans.value.offline
+    if (hasLoss) return `${trimFixed(loss, 1)}%`
+    return noSampleText.value
+  }
+
+  const getLatencySeries = (seriesName, key) => {
+    const source = Array.isArray(props.server[seriesName]) ? props.server[seriesName] : []
+    return source
+      .map(point => {
+        if (!point || typeof point !== 'object') return null
+        const ts = normalizeLatencyTimestamp(point.ts ?? point.timestamp, 0)
+        if (!ts) return null
+        return { ts, value: normalizeProbeMetricValue(point[key]) }
+      })
+      // Keep failed probes as positional placeholders so later samples stay
+      // aligned with their original time buckets in the latency chart.
+      .filter(point => point)
+      .sort((a, b) => a.ts - b.ts)
+  }
+
+  const getLatestSeriesValue = (series, fallback) => {
+    for (let index = series.length - 1; index >= 0; index -= 1) {
+      if (series[index].value !== null && series[index].value !== false) return series[index].value
+    }
+    const value = normalizeProbeMetricValue(fallback)
+    return value === false ? null : value
+  }
+
+  const getAverageSeriesValue = (series, fallback) => {
+    const values = series
+      .map(point => normalizeProbeMetricValue(point.value))
+      .filter(value => typeof value === 'number' && Number.isFinite(value))
+    if (values.length > 0) {
+      return values.reduce((sum, value) => sum + value, 0) / values.length
+    }
+    const value = normalizeProbeMetricValue(fallback)
+    return value === false ? null : value
+  }
+
+  const getLatencyWindowConfigPointCount = () => {
+    const points = Number(props.sysConfig?.latency_window?.points)
+    return Number.isInteger(points) && points > 0 ? points : DEFAULT_THREE_NET_POINT_COUNT
+  }
+
+  const getLatencyWindowPointCount = () => {
+    const pingCount = Array.isArray(props.server.ping) ? props.server.ping.length : 0
+    const lossCount = Array.isArray(props.server.loss) ? props.server.loss.length : 0
+    return Math.max(pingCount, lossCount, getLatencyWindowConfigPointCount())
+  }
+
+  // 判定“后台把该节点设成了 0（不使用该节点）”：优先用实时上报的 loss 标量（秒级生效），
+  // 缺失时回退到 loss 窗口的最后一条（最多滞后一个缓存周期）。只认 false，数值 0 是合法的 0% 丢包。
+  const isDisabledByLatestLoss = (key) => {
+    const realtime = normalizeProbeMetricValue(props.server[`loss_${key}`])
+    if (realtime === false) return true
+    if (realtime !== null) return false
+
+    const loss = Array.isArray(props.server.loss) ? props.server.loss : []
+    if (loss.length === 0) return false
+    const last = loss[loss.length - 1]
+    if (!last || typeof last !== 'object') return false
+    return normalizeProbeMetricValue(last[key]) === false
+  }
+
+  const buildThreeNetRow = (def) => {
+    const customName = props.sysConfig?.[def.nameKey]
+    const label = String(customName || trans.value[def.labelKey] || def.fallbackLabel)
+    const pingSeries = getLatencySeries('ping', def.key)
+    const lossSeries = getLatencySeries('loss', def.key)
+    const pointCount = Math.max(pingSeries.length, lossSeries.length, getLatencyWindowPointCount())
+    const points = Array.from({ length: pointCount }, (_, index) => {
+      const pingPoint = pingSeries[index] ?? null
+      const lossPoint = lossSeries[index] ?? null
+      const ping = pingPoint?.value ?? null
+      const loss = lossPoint?.value ?? null
+      const timestamp = pingPoint?.ts ?? lossPoint?.ts ?? null
+      const hasPing = typeof ping === 'number' && Number.isFinite(ping) && ping >= 0
+      const hasLoss = typeof loss === 'number' && Number.isFinite(loss)
+      const offline = !hasPing && !hasLoss
+      const pingSummary = formatPingBucketSummary(hasPing, ping, offline)
+      const lossSummary = formatLossBucketSummary(hasLoss, loss, offline)
+      return {
+        ping,
+        loss,
+        pingHeight: hasPing ? 84 : 25,
+        lossHeight: hasLoss ? 84 : 25,
+        pingColor: hasPing ? getPingColor(ping) : 'var(--accent-red)',
+        lossColor: offline ? 'var(--accent-red)' : getLossColor(loss),
+        pingOpacity: hasPing ? 0.94 : 0.52,
+        lossOpacity: hasLoss ? 0.94 : (offline ? 0.52 : 0.42),
+        pingTooltip: formatBucketTooltip(timestamp, pingSummary),
+        lossTooltip: formatBucketTooltip(timestamp, lossSummary)
+      }
+    })
+    const hasMeasuredPoint = points.some(point => (
+      (typeof point.ping === 'number' && Number.isFinite(point.ping)) ||
+      (typeof point.loss === 'number' && Number.isFinite(point.loss))
+    ))
+
+    return {
+      ...def,
+      label,
+      latestPing: getLatestSeriesValue(pingSeries, props.server[def.pingField]),
+      averageLoss: getAverageSeriesValue(lossSeries, props.server[def.lossField]),
+      title: hasMeasuredPoint ? '' : `${label} ${trans.value.offline}`,
+      points
+    }
+  }
+
+  const threeNetPanelCount = computed(() => getThreeNetPanelCount(props.sysConfig?.theme_options))
+
+  const threeNetDetails = computed(() => {
+    const enabled = []
+    const disabled = []
+    for (const def of THREE_NET_DEFS) {
+      (isDisabledByLatestLoss(def.key) ? disabled : enabled).push(def)
+    }
+    // 启用的节点优先且保持原顺序；不足配置条数时用禁用节点按原顺序补位
+    return [...enabled, ...disabled].slice(0, threeNetPanelCount.value).map(buildThreeNetRow)
+  })
+
+  const hasThreeNetDetails = computed(() => threeNetDetails.value.length > 0)
 
   const pingList = computed(() => [
     { label: 'CT', value: props.server.ping_ct },
     { label: 'CU', value: props.server.ping_cu },
     { label: 'CM', value: props.server.ping_cm },
-    { label: 'BD', value: props.server.ping_bd }
+    { label: 'BGP', value: props.server.ping_bd },
+    { label: props.server.node_1_name || 'Node 1', value: props.server.ping_node_1 },
+    { label: props.server.node_2_name || 'Node 2', value: props.server.ping_node_2 },
+    { label: props.server.node_3_name || 'Node 3', value: props.server.ping_node_3 },
+    { label: props.server.node_4_name || 'Node 4', value: props.server.ping_node_4 }
   ].filter(ping => !isPingDisabled(ping.value)))
 
   const hasPingData = computed(() => pingList.value.length > 0)
@@ -295,6 +486,9 @@ export function useServerCardData(props) {
     hasPublicIPv6,
     netInSpeed,
     netOutSpeed,
+    tcpConn,
+    udpConn,
+    connPair,
     totalRx,
     totalTx,
     totalRxMonthly,
@@ -305,8 +499,6 @@ export function useServerCardData(props) {
     uptimeText,
     ramUsageText,
     diskUsageText,
-    memoryUsageTitle,
-    dataTimeText,
     isExpired,
     expireText,
     getUsageColor,
@@ -316,8 +508,14 @@ export function useServerCardData(props) {
     isPingValid,
     isPingDisabled,
     getPingColor,
+    getLossColor,
+    formatPingValue,
+    formatLossValue,
     pingList,
     hasPingData,
+    threeNetDetails,
+    hasThreeNetDetails,
+    threeNetPanelCount,
     getPublicAssetUrl,
     formatBytes
   }

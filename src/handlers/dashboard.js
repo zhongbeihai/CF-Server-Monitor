@@ -1,5 +1,5 @@
-import { checkAuth, simpleAuthResponse } from '../middleware/auth.js';
-import { getLatestMetrics, getLatestMetricsForAllServers } from '../database/schema.js';
+import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from '../middleware/auth.js';
+import { getDashboardLatencyHistory, getLatestMetrics, getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, getServerDetail } from '../utils/cache.js';
 import { mergeMetricsIntoServer, coerceNumericMetricFields } from '../utils/metrics.js';
 import { normalizeLongHistoryPoints } from '../utils/settings.js';
@@ -9,24 +9,30 @@ import {
   getLatestReportSampleTimestamp,
   getWorkerLatestReportUpdates
 } from '../utils/latestReportCache.js';
-import {
-  cacheRealtimeState,
-  getCachedRealtimeState
-} from '../utils/realtimeStateCache.js';
 import { markFrontendRealtimeActive } from '../utils/realtimeBroadcastGate.js';
+import {
+  DASHBOARD_LATENCY_WINDOW_HOURS,
+  DASHBOARD_LATENCY_WINDOW_POINTS,
+  DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE
+} from '../utils/config.js';
 
-const LATEST_REPORT_ID_CHUNK_SIZE = 500;
-const LATENCY_NODE_FIELDS = ['ct', 'cu', 'cm', 'bd'];
-const LATENCY_LATEST_APPEND_THRESHOLD_MS = 2 * 60 * 1000;
+const PROBE_FIELDS = ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4'];
+
+// REST 接口中，丢包值为 null 表示该探针没有可用样本；此时隐藏对应的延迟和丢包字段。
+export function omitNullLossProbeFields(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+  const result = { ...item };
+  for (const field of PROBE_FIELDS) {
+    if (result[`loss_${field}`] === null) {
+      delete result[`loss_${field}`];
+      delete result[`ping_${field}`];
+    }
+  }
+  return result;
+}
 
 function createEmptyLatencyWindow() {
   return { ping: [], loss: [] };
-}
-
-function normalizeTimestamp(value, fallback = 0) {
-  const timestamp = Number(value);
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return fallback;
-  return timestamp < 10000000000 ? timestamp * 1000 : timestamp;
 }
 
 function toPublicIpReachability(value) {
@@ -81,147 +87,39 @@ function normalizeLatestReportUpdate(update) {
   };
 }
 
-function normalizeLatencyMetricValue(value) {
-  if (value === false || value === 'false') return false;
-  if (value === null || value === undefined) return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
-
-function normalizeLatencySeries(series) {
-  if (!Array.isArray(series)) return [];
-
-  return series
-    .map(point => {
-      if (!point || typeof point !== 'object') return null;
-      const ts = normalizeTimestamp(point.ts ?? point.timestamp, 0);
-      if (!ts) return null;
-
-      const normalized = { ts };
-      for (const field of LATENCY_NODE_FIELDS) {
-        if (Object.prototype.hasOwnProperty.call(point, field)) {
-          normalized[field] = normalizeLatencyMetricValue(point[field]);
-        }
-      }
-      return Object.keys(normalized).length > 1 ? normalized : null;
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.ts - b.ts);
-}
-
-function normalizeLatencyWindowUpdate(update) {
-  if (!update || !update.serverId) return null;
-  return {
-    serverId: String(update.serverId),
-    ping: normalizeLatencySeries(update.ping),
-    loss: normalizeLatencySeries(update.loss)
-  };
-}
-
-function attachLatencyWindowsToServers(servers, latencyWindows) {
-  const byServerId = new Map();
-  for (const update of latencyWindows || []) {
-    const normalized = normalizeLatencyWindowUpdate(update);
-    if (!normalized) continue;
-    byServerId.set(normalized.serverId, normalized);
-  }
-
+function attachLatencyHistoryToServers(servers, latencyHistory) {
   for (const server of servers || []) {
-    const window = byServerId.get(String(server.id)) || createEmptyLatencyWindow();
+    const window = latencyHistory?.get(String(server.id)) || createEmptyLatencyWindow();
     server.ping = window.ping;
     server.loss = window.loss;
   }
 }
 
-function buildLatencyPointFromMetrics(metrics, prefix) {
-  if (!metrics || typeof metrics !== 'object') return null;
-  const point = {};
-  for (const field of LATENCY_NODE_FIELDS) {
-    const metricField = `${prefix}_${field}`;
-    if (!Object.prototype.hasOwnProperty.call(metrics, metricField)) continue;
-    point[field] = normalizeLatencyMetricValue(metrics[metricField]);
-  }
-  return Object.keys(point).length > 0 ? point : null;
-}
-
-function shouldAppendLatestLatencyPoint(series, timestamp, now = Date.now()) {
-  if (!timestamp) return false;
-  if (now - timestamp > 5 * 60 * 1000) return false;
-  if (!Array.isArray(series) || series.length === 0) return true;
-
-  const latestTs = normalizeTimestamp(series[series.length - 1]?.ts, 0);
-  return !latestTs || timestamp - latestTs > LATENCY_LATEST_APPEND_THRESHOLD_MS;
-}
-
-function appendLatestLatencyPoint(server, metrics, timestamp, now = Date.now()) {
-  const ts = normalizeTimestamp(timestamp ?? metrics?.timestamp, 0);
-  if (!ts) return;
-
-  const pingPoint = buildLatencyPointFromMetrics(metrics, 'ping');
-  if (pingPoint && shouldAppendLatestLatencyPoint(server.ping, ts, now)) {
-    server.ping = [
-      ...((Array.isArray(server.ping) ? server.ping : []).slice(-29)),
-      { ts, ...pingPoint }
-    ];
-  }
-
-  const lossPoint = buildLatencyPointFromMetrics(metrics, 'loss');
-  if (lossPoint && shouldAppendLatestLatencyPoint(server.loss, ts, now)) {
-    server.loss = [
-      ...((Array.isArray(server.loss) ? server.loss : []).slice(-29)),
-      { ts, ...lossPoint }
-    ];
-  }
-}
-
-async function getDurableRealtimeState(env, serverIds, options = {}) {
-  const includeLatencyWindows = options?.includeLatencyWindows !== false;
-  const empty = { latestReportUpdates: [], latencyWindows: [] };
+async function getDurableRealtimeState(env, serverIds) {
+  const empty = { latestReportUpdates: [] };
   if (!env.METRICS_BROADCASTER || !Array.isArray(serverIds) || serverIds.length === 0) return empty;
-
-  // latestReportUpdates 需要跟随每次上报刷新；这里只复用较稳定的延迟窗口缓存。
-  const cachedState = includeLatencyWindows
-    ? getCachedRealtimeState(serverIds, { includeLatencyWindows })
-    : null;
-  const shouldFetchLatencyWindows = includeLatencyWindows && !cachedState;
 
   try {
     const id = env.METRICS_BROADCASTER.idFromName('global');
     const stub = env.METRICS_BROADCASTER.get(id);
     const updates = [];
-    const latencyWindows = [];
 
-    for (let offset = 0; offset < serverIds.length; offset += LATEST_REPORT_ID_CHUNK_SIZE) {
-      const chunk = serverIds.slice(offset, offset + LATEST_REPORT_ID_CHUNK_SIZE);
+    for (let offset = 0; offset < serverIds.length; offset += DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE) {
+      const chunk = serverIds.slice(offset, offset + DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE);
       const response = await stub.fetch('http://internal/latest-report-updates', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ serverIds: chunk, includeLatencyWindows: shouldFetchLatencyWindows })
+        body: JSON.stringify({ serverIds: chunk })
       });
       if (!response.ok) continue;
       const data = await response.json();
       if (Array.isArray(data?.updates)) updates.push(...data.updates);
-      if (shouldFetchLatencyWindows && Array.isArray(data?.latencyWindows)) {
-        latencyWindows.push(...data.latencyWindows);
-      }
     }
 
-    const state = {
-      latestReportUpdates: updates,
-      latencyWindows: shouldFetchLatencyWindows
-        ? latencyWindows
-        : (cachedState?.latencyWindows || [])
-    };
-    if (shouldFetchLatencyWindows) {
-      cacheRealtimeState(serverIds, { latestReportUpdates: [], latencyWindows }, { includeLatencyWindows });
-    }
-    return state;
+    return { latestReportUpdates: updates };
   } catch (e) {
     console.warn('[Dashboard] Failed to read realtime state:', e?.message || e);
-    return {
-      latestReportUpdates: [],
-      latencyWindows: cachedState?.latencyWindows || []
-    };
+    return empty;
   }
 }
 
@@ -253,18 +151,17 @@ function mergeLatestReportUpdates(serverIds, durableUpdates, workerUpdates) {
     .filter(Boolean);
 }
 
-async function getRealtimeStateForServers(env, serverIds, options = {}) {
-  const includeLatencyWindows = options?.includeLatencyWindows !== false;
+async function getRealtimeStateForServers(env, serverIds) {
   const normalizedServerIds = Array.from(new Set(
     (Array.isArray(serverIds) ? serverIds : [])
       .map(serverId => String(serverId || '').trim())
       .filter(Boolean)
   ));
   if (normalizedServerIds.length === 0) {
-    return { latestReportUpdates: [], latencyWindows: [] };
+    return { latestReportUpdates: [] };
   }
 
-  const durableState = await getDurableRealtimeState(env, normalizedServerIds, { includeLatencyWindows });
+  const durableState = await getDurableRealtimeState(env, normalizedServerIds);
   const durableLatestReportUpdates = durableState.latestReportUpdates;
 
   // DO 命中后反向预热当前 Worker isolate，降低随后 DO 休眠造成的空缓存概率。
@@ -277,15 +174,16 @@ async function getRealtimeStateForServers(env, serverIds, options = {}) {
       normalizedServerIds,
       durableLatestReportUpdates,
       getWorkerLatestReportUpdates(normalizedServerIds)
-    ),
-    latencyWindows: includeLatencyWindows ? durableState.latencyWindows : []
+    )
   };
 }
 
 export async function handleServerAPI(request, env, sys) {
   const isLoggedIn = await checkAuth(request, env, sys);
+  // App 口令只放宽可见范围（私有站点、隐藏服务器），与登录态等价，不涉及管理操作。
+  const canViewPrivate = isLoggedIn || hasAppPasswordAccess(request, sys);
   
-  if (sys.is_public !== 'true' && !isLoggedIn) {
+  if (sys.is_public !== 'true' && !canViewPrivate) {
     return simpleAuthResponse();
   }
   markFrontendRealtimeActive();
@@ -295,12 +193,12 @@ export async function handleServerAPI(request, env, sys) {
   
   if (!id) return createBadRequestResponse('Missing ID');
   
-  const server = await getServerDetail(env.DB, id, isLoggedIn);
+  const server = await getServerDetail(env.DB, id, canViewPrivate);
   if (!server) return createNotFoundResponse('Server not found');
   
   const [latestMetrics, realtimeState] = await Promise.all([
     getLatestMetrics(env.DB, id, server),
-    getRealtimeStateForServers(env, [id], { includeLatencyWindows: false })
+    getRealtimeStateForServers(env, [id])
   ]);
   mergeMetricsIntoServer(server, latestMetrics);
   server.latestReportUpdates = realtimeState.latestReportUpdates;
@@ -308,25 +206,30 @@ export async function handleServerAPI(request, env, sys) {
     long_history_points: Number(normalizeLongHistoryPoints(sys.long_history_points))
   };
   
-  return createSuccessResponse(withoutPrivateServerFields(server));
+  return createSuccessResponse(omitNullLossProbeFields(withoutPrivateServerFields(server)));
 }
 
 export async function handleServersAPI(request, env, sys) {
   const isLoggedIn = await checkAuth(request, env, sys);
+  const canViewPrivate = isLoggedIn || hasAppPasswordAccess(request, sys);
   
-  if (sys.is_public !== 'true' && !isLoggedIn) {
+  if (sys.is_public !== 'true' && !canViewPrivate) {
     return simpleAuthResponse();
   }
   markFrontendRealtimeActive();
   
-  const results = (await getAllServers(env.DB, isLoggedIn)).map(withoutPrivateServerFields);
+  const results = (await getAllServers(env.DB, canViewPrivate)).map(withoutPrivateServerFields);
+  const shouldIncludeLatencyHistory = sys.show_three_net_details === 'true';
   
   const serverIds = results.map(server => server.id).filter(Boolean);
-  const [latestMetricsMap, realtimeState] = await Promise.all([
+  const [latestMetricsMap, realtimeState, latencyHistory] = await Promise.all([
     getLatestMetricsForAllServers(env.DB),
-    getRealtimeStateForServers(env, serverIds)
+    getRealtimeStateForServers(env, serverIds),
+    shouldIncludeLatencyHistory
+      ? getDashboardLatencyHistory(env.DB, results)
+      : Promise.resolve(new Map())
   ]);
-  attachLatencyWindowsToServers(results, realtimeState.latencyWindows);
+  attachLatencyHistoryToServers(results, latencyHistory);
   
   const now = Date.now();
   let globalOnline = 0;
@@ -341,7 +244,6 @@ export async function handleServersAPI(request, env, sys) {
     if (latestMetrics) {
       isOnline = (now - latestMetrics.timestamp) < 300000;
       mergeMetricsIntoServer(server, latestMetrics);
-      appendLatestLatencyPoint(server, latestMetrics, latestMetrics.timestamp, now);
     }
     normalizePublicIpFields(server);
     
@@ -379,8 +281,20 @@ export async function handleServersAPI(request, env, sys) {
       show_price: sys.show_price === 'true',
       show_expire: sys.show_expire === 'true',
       show_tf: sys.show_tf === 'true',
-      show_time: sys.show_time === 'true',
-      display_mode: sys.display_mode || 'bar'
+      show_three_net_details: sys.show_three_net_details === 'true',
+      custom_ct_name: sys.custom_ct_name || '电信',
+      custom_cu_name: sys.custom_cu_name || '联通',
+      custom_cm_name: sys.custom_cm_name || '移动',
+      custom_bd_name: sys.custom_bd_name || 'BGP',
+      node_1_name: sys.node_1_name || 'Node 1',
+      node_2_name: sys.node_2_name || 'Node 2',
+      node_3_name: sys.node_3_name || 'Node 3',
+      node_4_name: sys.node_4_name || 'Node 4',
+      display_mode: sys.display_mode || 'bar',
+      latency_window: {
+        points: DASHBOARD_LATENCY_WINDOW_POINTS,
+        hours: DASHBOARD_LATENCY_WINDOW_HOURS
+      }
     }
   };
 

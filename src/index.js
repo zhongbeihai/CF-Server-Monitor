@@ -6,13 +6,22 @@ import { serveFrontend } from './handlers/frontend.js';
 import { handleUpdate, handleWebSocketUpgrade, handleUpdateWebSocketUpgrade } from './handlers/update.js';
 import { handleServerAPI, handleServersAPI } from './handlers/dashboard.js';
 import { handleTheme } from './handlers/theme.js';
-import { loadSettings, loadSiteSettings, loadAppearanceOptions, normalizeLongHistoryPoints, setDebug, debug, getCurrentVersion } from './utils/settings.js';
-import { checkAuth, simpleAuthResponse } from './middleware/auth.js';
+import { isValidThemeOptions, loadSettings, loadSiteSettings, loadAppearanceOptions, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, saveThemeOptions, setDebug, debug } from './utils/settings.js';
+import { omitNullLossProbeFields } from './handlers/dashboard.js';
+import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from './middleware/auth.js';
 import { getServerDetail, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration } from './utils/cache.js';
 import { AppError, createSuccessResponse, createUnauthorizedResponse, createBadRequestResponse, createNotFoundResponse, createErrorResponse } from './utils/errors.js';
 import { verifyTurnstileToken } from './utils/common.js';
 import { getCorsAllowedOrigins, createOptionsResponse, applyCors } from './utils/cors.js';
 import { getRemoteVersion } from './utils/version.js';
+import {
+  HISTORY_ALL_QUERY_COLUMNS
+} from './utils/historyFields.js';
+import {
+  CURRENT_VERSION,
+  DASHBOARD_LATENCY_WINDOW_HOURS,
+  DASHBOARD_LATENCY_WINDOW_POINTS
+} from './utils/config.js';
 // Durable Objects: 实时指标广播
 // 显式 import + extends，确保 wrangler 静态分析器能在入口文件直接识别此 DO 类
 import { MetricsBroadcaster as _MetricsBroadcaster }
@@ -104,16 +113,18 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
     sys = await loadSiteSettings(env.DB);
   }
   const isLoggedIn = await checkAuth(request, env, sys);
+  // App 口令与登录态等价，只放宽只读范围：私有站点、隐藏服务器与超过 24 小时的历史。
+  const canViewPrivate = isLoggedIn || hasAppPasswordAccess(request, sys);
   
-  if (sys.is_public !== 'true' && !isLoggedIn) {
+  if (sys.is_public !== 'true' && !canViewPrivate) {
     return simpleAuthResponse();
   }
   
-  if (hours > 24 && !isLoggedIn) {
+  if (hours > 24 && !canViewPrivate) {
     return createUnauthorizedResponse();
   }
   
-  const server = await getServerDetail(env.DB, id, isLoggedIn);
+  const server = await getServerDetail(env.DB, id, canViewPrivate);
   if (!server) return createNotFoundResponse();
   
   // 最多查询7天数据
@@ -125,7 +136,10 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
 
   const cached = getMetricsHistoryCache(id, clampedHours, columns, longHistoryPoints);
   if (cached && Date.now() - cached.timestamp < cacheDuration) {
-    return createSuccessResponse(cached.data, { 'X-Cache': 'HIT' });
+    const cachedData = Array.isArray(cached.data)
+      ? cached.data.map(omitNullLossProbeFields)
+      : cached.data;
+    return createSuccessResponse(cachedData, { 'X-Cache': 'HIT' });
   }
   
   let data;
@@ -140,6 +154,15 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
     );
   } catch (e) {
     const message = e && e.message ? e.message : String(e);
+    if (/invalid history partition id/i.test(message)) {
+      debug('[History] 服务器未分配历史分区，无法按主键范围查询:', message);
+      return new Response(JSON.stringify({
+        message: 'historyPartitionNotAssigned'
+      }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
     if (/no such column/i.test(message)) {
       debug('[History] 数据库字段缺失，可能尚未升级数据库:', message);
       return new Response(JSON.stringify({
@@ -152,9 +175,12 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
     throw e;
   }
   
-  setMetricsHistoryCache(id, clampedHours, columns, data, longHistoryPoints);
+  const sanitizedData = Array.isArray(data)
+    ? data.map(omitNullLossProbeFields)
+    : data;
+  setMetricsHistoryCache(id, clampedHours, columns, sanitizedData, longHistoryPoints);
   
-  return createSuccessResponse(data, { 'X-Cache': 'MISS' });
+  return createSuccessResponse(sanitizedData, { 'X-Cache': 'MISS' });
 }
 
 export default {
@@ -181,7 +207,8 @@ export default {
       const search = target.search;
       target.pathname = '/admin';
       target.search = '';
-      target.hash = `admin${search}`;
+      // 与前端入口地址统一为 #/admin 形式；旧式 #admin 由前端归一化兼容
+      target.hash = `/admin${search}`;
       return Response.redirect(target.toString(), 302);
     }
 
@@ -201,7 +228,7 @@ export default {
     ];
 
     const isApiRequest = path.startsWith('/api/') || path.startsWith('/admin/api');
-    if (path === '/api/config' || path === '/clearHistory') {
+    if (path === '/api/config' || path === '/api/theme_options' || path === '/clearHistory') {
       await initDatabase(env.DB);
     }
 
@@ -223,7 +250,8 @@ export default {
       
       // 全局 Turnstile 验证：仅 turnstile_enabled 开启时拦截所有 API 请求
       // turnstile_login_enabled 仅在登录时验证，不在此处拦截
-      if (turnstileEnabled) {
+      // 携带正确 App 访问口令的第三方客户端放行；登录处的 Turnstile 校验同样可由 App 口令绕过。
+      if (turnstileEnabled && !hasAppPasswordAccess(request, sys)) {
         const hasValidCookie = await isTurnstileVerified(request, env, sys);
         
         if (!hasValidCookie) {
@@ -289,7 +317,7 @@ export default {
         const remoteVersion = isLoggedIn ? await getRemoteVersion() : null;
 
         return createSuccessResponse({
-          version: getCurrentVersion(),
+          version: CURRENT_VERSION,
           ...(isLoggedIn ? {
             last_workers_version: remoteVersion?.workers || null,
             last_agent_version: remoteVersion?.agent || null
@@ -299,12 +327,27 @@ export default {
           turnstile_enabled: turnstileEnabled,
           turnstile_login_enabled: turnstileEnabled || turnstileLoginEnabled,
           turnstile_site_key: sys.turnstile_site_key || '',
+          custom_ct_name: sys.custom_ct_name || '电信',
+          custom_cu_name: sys.custom_cu_name || '联通',
+          custom_cm_name: sys.custom_cm_name || '移动',
+          custom_bd_name: sys.custom_bd_name || 'BGP',
+          node_1_name: sys.node_1_name || 'Node 1',
+          node_2_name: sys.node_2_name || 'Node 2',
+          node_3_name: sys.node_3_name || 'Node 3',
+          node_4_name: sys.node_4_name || 'Node 4',
           site_title: appearanceOptions.site_title || '',
           display_mode: appearanceOptions.display_mode || 'bar',
+          preferred_theme: appearanceOptions.preferred_theme || 'auto',
+          default_language: appearanceOptions.default_language || 'auto',
           theme_options: appearanceOptions.theme_options || {},
           verified: verified,
           turnstile_verified: turnstileVerified,
-          long_history_points: Number(normalizeLongHistoryPoints(sys.long_history_points))
+          frontend_ws_timeout_minutes: Number(normalizeFrontendWsTimeoutMinutes(sys.frontend_ws_timeout_minutes)),
+          long_history_points: Number(normalizeLongHistoryPoints(sys.long_history_points)),
+          latency_window: {
+            points: DASHBOARD_LATENCY_WINDOW_POINTS,
+            hours: DASHBOARD_LATENCY_WINDOW_HOURS
+          }
         });
       }},
       { method: 'GET', path: '/theme', handler: async () => {
@@ -324,6 +367,32 @@ export default {
           'X-CFSM-Theme-Source': themeResult.cached ? 'cache' : 'raw'
         })
       }},
+      { method: 'POST', path: '/api/theme_options', handler: async () => {
+        await ensureSiteSettings();
+        if (!await checkAuth(request, env, sys)) {
+          return simpleAuthResponse();
+        }
+
+        let data;
+        try {
+          data = await request.json();
+        } catch (_) {
+          return createBadRequestResponse('invalidJson');
+        }
+
+        const themeOptions = data?.theme_options;
+        if (!isValidThemeOptions(themeOptions)) {
+          return createBadRequestResponse('invalidThemeOptionsFormat');
+        }
+
+        await saveThemeOptions(env.DB, themeOptions);
+        sys.theme_options = themeOptions;
+        return createSuccessResponse({
+          success: true,
+          theme_options: themeOptions,
+          message: 'updateSuccess'
+        });
+      }},
       { method: 'GET', path: '/api/server', handler: async () => {
         await ensureSiteSettings();
         return handleServerAPI(request, env, sys);
@@ -338,7 +407,7 @@ export default {
         await ensureSiteSettings();
         const id = url.searchParams.get('id');
         const hours = parseFloat(url.searchParams.get('hours') || '24');
-        const allColumns = 'cpu, gpu_info, ram_total, ram_used, disk_total, disk_used, disk_read_bps, disk_write_bps, disk_read_iops, disk_write_iops, disk_await_ms, disk_util, processes, net_in_speed, net_out_speed, tcp_conn, udp_conn, ping_ct, ping_cu, ping_cm, ping_bd, loss_ct, loss_cu, loss_cm, loss_bd, swap_total, swap_used, load_avg, region, kernel_version';
+        const allColumns = HISTORY_ALL_QUERY_COLUMNS.join(', ');
         // 后续版本可以删掉region 字段，用于升级数据库提示
         return fetchHistoryData(env, request, id, hours, allColumns, sys);
       }},
@@ -374,10 +443,6 @@ export default {
         }
 
         if (setTurnstileVerified) {
-          const expires = Math.floor(Date.now() / 1000) + 3600;
-          const cookieData = { expires, verified: true, timestamp: Date.now() };
-          const encryptedData = await encryptTurnstileData(cookieData, env, sys);
-
           const finalHeaders = new Headers(response.headers);
           finalHeaders.set('Access-Control-Allow-Origin', request.headers.get('Origin') || '');
           finalHeaders.set('Access-Control-Allow-Credentials', 'true');
@@ -412,11 +477,15 @@ export default {
       if (day === 0 && hour === 0 && minute < 5) {
         debug('[Cron] 每周日0:00-0:05表轮换期间，跳过离线节点检测');
       } else {
+        // 两项检测共用本轮设置，避免偶数分钟再次强制刷新。
+        const siteSettings = await loadSiteSettings(env.DB, {
+          forceRefresh: !!env.METRICS_BROADCASTER && minute % 2 === 0
+        });
         debug('[Cron] 开始执行离线节点检测');
-        await checkOfflineNodes(env.DB);
+        await checkOfflineNodes(env.DB, { siteSettings });
         debug('[Cron] 离线节点检测完成');
         debug('[Cron] 开始执行资源负载告警检测');
-        await checkResourceAlerts(env);
+        await checkResourceAlerts(env, { siteSettings });
         debug('[Cron] 资源负载告警检测完成');
       }
     } else if (cron === '0 * * * *') {
@@ -425,12 +494,8 @@ export default {
         await weeklyCleanup(env.DB);
         debug('[Cron] 每周数据清理任务完成');
       }
-      
-      if (hour === 12) {
-        debug('[Cron] 开始执行服务器到期检测');
-        await checkExpiringServers(env.DB);
-        debug('[Cron] 服务器到期检测完成');
-      }
+      debug('[Cron] 检查是否到达服务器到期检测时间');
+      await checkExpiringServers(env.DB, { scheduled: true, now: now.getTime() });
     }else if(env.DEBUG == 1){
       if (cron === '0 0 * * 0') {
         debug('[Cron DEBUG] 开始执行每周数据清理任务（表轮换）');

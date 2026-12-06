@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MetricsBroadcaster } from '../src/durable/MetricsBroadcaster.js';
-import { getHistoryMetrics, handleWebSocketUpgrade } from '../src/handlers/update.js';
+import { getHistoryMetrics, handleUpdateWebSocketUpgrade, handleWebSocketUpgrade } from '../src/handlers/update.js';
 import { buildAuthCookie, generateToken } from '../src/middleware/auth.js';
+import { buildResourceAlertNotificationPayloads } from '../src/services/notification.js';
+import { clearSiteSettingsCache, DEFAULT_NOTIFICATION_TEMPLATE, normalizeNotificationTemplate, normalizeResourceAlertRules } from '../src/utils/settings.js';
+import { UPDATE_MAX_REQUEST_BYTES } from '../src/utils/config.js';
+import { HISTORY_INSERT_COLUMNS } from '../src/utils/historyFields.js';
 
 globalThis.WebSocketRequestResponsePair = class WebSocketRequestResponsePair {
   constructor(request, response) {
@@ -55,8 +59,12 @@ function makeSettingsDb(settingsSource) {
   };
 }
 
-function makeDescriptor(md5 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', schemaVersion = 5) {
-  const serialized = schemaVersion >= 5
+function makeDescriptor(md5 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', schemaVersion = 7) {
+  const serialized = schemaVersion >= 7
+    ? `collect_interval=2&report_interval=60&reset_day=1&schema_version=${schemaVersion}&custom_ct=&custom_cu=&custom_cm=&custom_bd=&interface=&node_1=&node_2=&node_3=&node_4=&connection_mode=auto&wss_report_interval=2&ping_mode=tcp`
+    : schemaVersion >= 6
+    ? `collect_interval=2&report_interval=60&reset_day=1&schema_version=${schemaVersion}&custom_ct=&custom_cu=&custom_cm=&custom_bd=&interface=&connection_mode=auto&wss_report_interval=2&ping_mode=tcp`
+    : schemaVersion >= 5
     ? `collect_interval=2&report_interval=60&reset_day=1&schema_version=${schemaVersion}&custom_ct=&custom_cu=&custom_cm=&custom_bd=&interface=&connection_mode=auto&wss_report_interval=2`
     : schemaVersion >= 4
       ? `collect_interval=0&report_interval=60&reset_day=1&schema_version=${schemaVersion}&custom_ct=&custom_cu=&custom_cm=&custom_bd=&interface=&connection_mode=auto`
@@ -77,6 +85,15 @@ function makeDescriptor(md5 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', schemaVersion 
   }
   if (schemaVersion >= 5) {
     config.wss_report_interval = 2;
+  }
+  if (schemaVersion >= 6) {
+    config.ping_mode = 'tcp';
+  }
+  if (schemaVersion >= 7) {
+    config.node_1 = '';
+    config.node_2 = '';
+    config.node_3 = '';
+    config.node_4 = '';
   }
   return {
     serialized,
@@ -130,6 +147,28 @@ test('private frontend WebSocket rejects unauthenticated clients', async () => {
   assert.equal(forwarded, false);
 });
 
+test('Agent WSS upgrade rejects disabled state with fast-switch envelope', async () => {
+  clearSiteSettingsCache();
+  let forwarded = false;
+  const response = await handleUpdateWebSocketUpgrade(
+    makeWebSocketUpgradeRequest('https://example.com/update'),
+    makeWebSocketEnv({
+      wss_report_enabled: 'false'
+    }, () => {
+      forwarded = true;
+    })
+  );
+
+  assert.equal(response.status, 409);
+  assert.equal(response.headers.get('X-Agent-Wss-Mode'), 'disabled');
+  assert.equal(response.headers.get('X-Agent-Wss-Reason'), 'wss_disabled');
+  const body = await response.json();
+  assert.equal(body.code, 409);
+  assert.equal(body.text, 'wss_disabled');
+  assert.equal(body.connection_mode, 'http');
+  assert.equal(forwarded, false);
+});
+
 test('private frontend WebSocket accepts query token auth', async () => {
   let forwardedUrl = '';
   const env = makeWebSocketEnv({ is_public: 'false' }, request => {
@@ -163,6 +202,91 @@ test('private frontend WebSocket accepts auth cookie', async () => {
 
   assert.equal(response.status, 101);
   assert.equal(forwarded, true);
+});
+
+test('Agent WSS upgrade follows the configured UTC hour schedule', async () => {
+  const currentHour = new Date().getUTCHours();
+  let forwarded = false;
+  clearSiteSettingsCache();
+  const enabledResponse = await handleUpdateWebSocketUpgrade(
+    makeWebSocketUpgradeRequest('https://example.com/update'),
+    makeWebSocketEnv({
+      wss_report_enabled: 'true',
+      wss_report_hours: [currentHour]
+    }, () => {
+      forwarded = true;
+    })
+  );
+
+  assert.equal(enabledResponse.status, 101);
+  assert.equal(forwarded, true);
+
+  clearSiteSettingsCache();
+  forwarded = false;
+  const disabledResponse = await handleUpdateWebSocketUpgrade(
+    makeWebSocketUpgradeRequest('https://example.com/update'),
+    makeWebSocketEnv({
+      wss_report_enabled: 'true',
+      wss_report_hours: [(currentHour + 1) % 24]
+    }, () => {
+      forwarded = true;
+    })
+  );
+
+  assert.equal(disabledResponse.status, 409);
+  assert.equal(disabledResponse.headers.get('X-Agent-Wss-Mode'), 'inactive');
+  assert.equal(disabledResponse.headers.get('X-Agent-Wss-Reason'), 'wss_schedule_inactive');
+  const disabledBody = await disabledResponse.json();
+  assert.equal(disabledBody.text, 'wss_schedule_inactive');
+  assert.equal(disabledBody.connection_mode, 'http');
+  assert.equal(forwarded, false);
+});
+
+test('Durable Object rechecks Agent WSS schedule before accepting a socket', async () => {
+  clearSiteSettingsCache();
+  const currentHour = new Date().getUTCHours();
+  const broadcaster = makeBroadcaster([], {
+    DB: makeSettingsDb({
+      wss_report_enabled: 'true',
+      wss_report_hours: [(currentHour + 1) % 24]
+    })
+  });
+
+  const response = await broadcaster._handleAgentReportWebSocket(
+    makeWebSocketUpgradeRequest('http://internal/update'),
+    new URL('http://internal/update')
+  );
+
+  assert.equal(response.status, 409);
+  assert.equal(response.headers.get('X-Agent-Wss-Mode'), 'inactive');
+  assert.equal(response.headers.get('X-Agent-Wss-Reason'), 'wss_schedule_inactive');
+  const body = await response.json();
+  assert.equal(body.text, 'wss_schedule_inactive');
+  assert.equal(body.connection_mode, 'http');
+  assert.equal(broadcaster.standardAgentWebSocketCount, 0);
+});
+
+test('Durable Object rejects Agent WSS upgrade when report is disabled', async () => {
+  clearSiteSettingsCache();
+  const broadcaster = makeBroadcaster([], {
+    DB: makeSettingsDb({
+      wss_report_enabled: 'false'
+    })
+  });
+
+  const response = await broadcaster._handleAgentReportWebSocket(
+    makeWebSocketUpgradeRequest('http://internal/update'),
+    new URL('http://internal/update')
+  );
+
+  assert.equal(response.status, 409);
+  assert.equal(response.headers.get('X-Agent-Wss-Mode'), 'disabled');
+  assert.equal(response.headers.get('X-Agent-Wss-Reason'), 'wss_disabled');
+  const body = await response.json();
+  assert.equal(body.code, 409);
+  assert.equal(body.text, 'wss_disabled');
+  assert.equal(body.connection_mode, 'http');
+  assert.equal(broadcaster.standardAgentWebSocketCount, 0);
 });
 
 test('WSS agent config state only requests ack for fields in current report', () => {
@@ -287,6 +411,15 @@ test('frontend realtime hint pushes active interval to connected agents', async 
 
 test('WSS agent context uses current report interval from payload', async () => {
   const broadcaster = makeBroadcaster();
+  broadcaster.agentServerDetails.set('server-1', {
+    data: {
+      id: 'server-1',
+      history_partition_id: 42,
+      report_interval: 60,
+      wss_report_interval: 2
+    },
+    time: Date.now()
+  });
   let serialized = null;
   const context = await broadcaster._resolveAgentContext({
     serializeAttachment(value) {
@@ -298,7 +431,7 @@ test('WSS agent context uses current report interval from payload', async () => 
     serverId: 'server-1',
     historyPartitionId: 42,
     reportIntervalMs: 60000,
-    configSchema: '5',
+    configSchema: '6',
     configMd5: 'none'
   }, {
     id: 'server-1',
@@ -309,6 +442,157 @@ test('WSS agent context uses current report interval from payload', async () => 
   assert.equal(context.wssReportIntervalMs, 2000);
   assert.equal(serialized.reportIntervalMs, 120000);
   assert.equal(serialized.wssReportIntervalMs, 2000);
+});
+
+test('WSS agent context keeps an authenticated session when server lookup throws', async () => {
+  const closed = [];
+  const broadcaster = makeBroadcaster([], {
+    DB: {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async first() {
+            throw new Error('D1_ERROR');
+          }
+        };
+      }
+    }
+  });
+  let serialized = null;
+
+  const context = await broadcaster._resolveAgentContext({
+    serializeAttachment(value) {
+      serialized = value;
+    },
+    send() {},
+    close(code, reason) {
+      closed.push({ code, reason });
+    }
+  }, {
+    kind: 'agent-report',
+    authenticated: true,
+    serverId: 'degraded-server',
+    historyPartitionId: 12
+  }, {
+    id: 'degraded-server'
+  });
+
+  assert.ok(context);
+  assert.equal(context.historyPartitionId, 12);
+  assert.equal(serialized.historyPartitionId, 12);
+  assert.equal(closed.length, 0);
+});
+
+test('WSS agent context asks the agent to retry when lookup throws before auth', async () => {
+  const sent = [];
+  const closed = [];
+  const broadcaster = makeBroadcaster([], {
+    DB: {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async first() {
+            throw new Error('D1_ERROR');
+          }
+        };
+      }
+    }
+  });
+
+  const context = await broadcaster._resolveAgentContext({
+    serializeAttachment() {},
+    send(message) {
+      sent.push(JSON.parse(message));
+    },
+    close(code, reason) {
+      closed.push({ code, reason });
+    }
+  }, {
+    kind: 'agent-report',
+    authenticated: false,
+    serverId: ''
+  }, {
+    id: 'degraded-server-2'
+  });
+
+  assert.equal(context, null);
+  assert.equal(sent[0].code, 503);
+  assert.equal(closed[0].code, 1013);
+});
+
+test('WSS agent report rejects oversized frames before parsing', async () => {
+  const sent = [];
+  const closed = [];
+  const broadcaster = makeBroadcaster();
+
+  await broadcaster._handleAgentReportMessage({
+    send(message) {
+      sent.push(JSON.parse(message));
+    },
+    close(code, reason) {
+      closed.push({ code, reason });
+    }
+  }, 'x'.repeat(UPDATE_MAX_REQUEST_BYTES + 1), {});
+
+  assert.equal(sent[0].code, 413);
+  assert.equal(sent[0].text, 'payload_too_large');
+  assert.equal(closed[0].code, 1009);
+});
+
+test('WSS agent context closes and clears caches when server no longer exists', async () => {
+  const sent = [];
+  const closed = [];
+  const broadcaster = makeBroadcaster([], {
+    DB: {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async first() {
+            return null;
+          }
+        };
+      }
+    }
+  });
+  broadcaster.agentServerDetails.set('deleted-server-test', {
+    data: { id: 'deleted-server-test' },
+    time: Date.now() - 121 * 1000
+  });
+  broadcaster.agentHistoryWrites.set('deleted-server-test', {});
+  broadcaster.latestReportUpdates.set('deleted-server-test', {});
+
+  const context = await broadcaster._resolveAgentContext({
+    serializeAttachment() {
+      throw new Error('attachment should not be serialized for a deleted server');
+    },
+    send(message) {
+      sent.push(JSON.parse(message));
+    },
+    close(code, reason) {
+      closed.push({ code, reason });
+    }
+  }, {
+    kind: 'agent-report',
+    authenticated: true,
+    serverId: 'deleted-server-test'
+  }, {
+    id: 'deleted-server-test'
+  });
+
+  assert.equal(context, null);
+  assert.equal(sent[0].type, 'error');
+  assert.equal(sent[0].code, 404);
+  assert.equal(sent[0].text, 'server_not_found');
+  assert.equal(closed[0].code, 1008);
+  assert.equal(broadcaster.agentServerDetails.has('deleted-server-test'), false);
+  assert.equal(broadcaster.agentHistoryWrites.has('deleted-server-test'), false);
+  assert.equal(broadcaster.latestReportUpdates.has('deleted-server-test'), false);
 });
 
 test('WSS agent config ack is skipped when report omits config state', async () => {
@@ -325,7 +609,7 @@ test('WSS agent config ack is skipped when report omits config state', async () 
       configMd5: 'none'
     },
     serverId: 'server-1',
-    agentConfig: { schema: '5', md5: 'none', requested: false }
+    agentConfig: { schema: '6', md5: 'none', requested: false }
   });
 
   assert.equal(loads, 0);
@@ -343,7 +627,7 @@ test('WSS agent config ack is built when report includes config state', async ()
   const ack = await broadcaster._buildAgentConfigAck({
     attachment: {},
     serverId: 'server-1',
-    agentConfig: { schema: '5', md5: 'none', requested: true }
+    agentConfig: { schema: '6', md5: 'none', requested: true }
   });
 
   assert.equal(loads, 1);
@@ -353,6 +637,7 @@ test('WSS agent config ack is built when report includes config state', async ()
   assert.equal(ack.config_body, makeDescriptor().serialized);
   assert.equal(ack.payload.report_interval, 60);
   assert.equal(ack.payload.connection_mode, 'auto');
+  assert.equal(ack.payload.ping_mode, 'tcp');
   assert.equal(Object.prototype.hasOwnProperty.call(ack, 'config'), false);
 });
 
@@ -384,7 +669,7 @@ test('WSS agent config push uses string body and structured payload', () => {
         kind: 'agent-report',
         authenticated: true,
         serverId: 'server-1',
-        configSchema: '5',
+        configSchema: '7',
         configMd5: 'none'
       };
     },
@@ -403,6 +688,7 @@ test('WSS agent config push uses string body and structured payload', () => {
   assert.equal(sent[0].config_body, makeDescriptor().serialized);
   assert.equal(sent[0].payload.report_interval, 60);
   assert.equal(sent[0].payload.connection_mode, 'auto');
+  assert.equal(sent[0].payload.ping_mode, 'tcp');
   assert.equal(Object.prototype.hasOwnProperty.call(sent[0], 'config'), false);
 });
 
@@ -424,6 +710,7 @@ test('WSS agent config push keeps legacy schema without connection mode', () => 
   };
   const broadcaster = makeBroadcaster([ws]);
   const descriptors = new Map([
+    [7, makeDescriptor('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 7)],
     [5, makeDescriptor('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 5)],
     [4, makeDescriptor('dddddddddddddddddddddddddddddddd', 4)],
     [3, makeDescriptor('cccccccccccccccccccccccccccccccc', 3)]
@@ -505,10 +792,54 @@ test('agent report mode change closes existing Agent WSS when disabled', async (
   });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].type, 'error');
-  assert.equal(sent[0].code, 403);
+  assert.equal(sent[0].code, 409);
+  assert.equal(sent[0].text, 'wss_disabled');
+  assert.equal(sent[0].connection_mode, 'http');
   assert.deepEqual(closed, [{
-    code: 1008,
-    reason: 'Agent WSS report disabled'
+    code: 1013,
+    reason: 'wss_disabled'
+  }]);
+});
+
+test('Agent WSS closes on the first report after entering a disabled UTC hour', async () => {
+  clearSiteSettingsCache();
+  const currentHour = new Date().getUTCHours();
+  const sent = [];
+  const closed = [];
+  let attachment = {
+    kind: 'agent-report',
+    authenticated: true,
+    serverId: 'server-1',
+    wssScheduleCheckAfter: Date.now() - 1
+  };
+  const ws = {
+    serializeAttachment(value) {
+      attachment = value;
+    },
+    send(message) {
+      sent.push(JSON.parse(message));
+    },
+    close(code, reason) {
+      closed.push({ code, reason });
+    }
+  };
+  const broadcaster = makeBroadcaster([], {
+    DB: makeSettingsDb({
+      wss_report_enabled: 'true',
+      wss_report_hours: [(currentHour + 1) % 24]
+    })
+  });
+
+  await broadcaster._handleAgentReportMessage(ws, JSON.stringify({ metrics: { cpu: 1 } }), attachment);
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, 'error');
+  assert.equal(sent[0].code, 409);
+  assert.equal(sent[0].text, 'wss_schedule_inactive');
+  assert.equal(sent[0].connection_mode, 'http');
+  assert.deepEqual(closed, [{
+    code: 1013,
+    reason: 'wss_schedule_inactive'
   }]);
 });
 
@@ -537,7 +868,7 @@ test('batch push latestReportOnly keeps latest report updates without subscriber
   const latestResponse = await broadcaster.fetch(new Request('http://internal/latest-report-updates', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ serverIds: ['server-1'], includeLatencyWindows: false })
+    body: JSON.stringify({ serverIds: ['server-1'] })
   }));
   const latest = await latestResponse.json();
 
@@ -547,6 +878,66 @@ test('batch push latestReportOnly keeps latest report updates without subscriber
   assert.equal(latest.updates[0].samples.length, 2);
   assert.deepEqual(latest.updates[0].samples.map(sample => sample.data.cpu), [10, 20]);
   assert.equal(Number.isFinite(latest.updates[0].reportAgeMs), true);
+});
+
+test('Agent WSS batches all-scope subscribers while single-server subscribers stay realtime', async () => {
+  const allMessages = [];
+  const singleMessages = [];
+  const makeFrontendSocket = (attachment, messages) => ({
+    deserializeAttachment() {
+      return attachment;
+    },
+    send(message) {
+      messages.push(JSON.parse(message));
+    }
+  });
+  const broadcaster = makeBroadcaster([
+    makeFrontendSocket({ scope: 'all', serverIds: ['server-1', 'server-2'] }, allMessages),
+    makeFrontendSocket({ scope: 'server-1', serverIds: [] }, singleMessages)
+  ]);
+
+  await broadcaster._ingestRealtimeUpdates([{
+    serverId: 'server-1',
+    samples: [{ ts: 2_000, data: { cpu: 20 } }]
+  }], 10_000, { batchFrontend: true });
+  await broadcaster._ingestRealtimeUpdates([{
+    serverId: 'server-1',
+    samples: [{ ts: 1_000, data: { cpu: 10 } }]
+  }, {
+    serverId: 'server-2',
+    samples: [{ ts: 3_000, data: { cpu: 30 } }]
+  }], 20_000, { batchFrontend: true });
+
+  assert.equal(allMessages.length, 0);
+  assert.equal(singleMessages.length, 2);
+  assert.deepEqual(singleMessages.map(message => message.updates[0].samples[0].data.cpu), [20, 10]);
+  assert.equal(singleMessages.every(message => message.updates.length === 1), true);
+  assert.notEqual(broadcaster.frontendBroadcastTimer, null);
+
+  broadcaster._flushFrontendBroadcastBatch();
+
+  assert.equal(allMessages.length, 1);
+  assert.equal(allMessages[0].type, 'batchUpdate');
+  assert.equal(allMessages[0].ts, 20_000);
+  assert.deepEqual(allMessages[0].updates.map(update => update.serverId), ['server-1', 'server-2']);
+  assert.deepEqual(allMessages[0].updates[0].samples.map(sample => sample.ts), [1_000, 2_000]);
+  assert.deepEqual(allMessages[0].updates[0].samples.map(sample => sample.data.cpu), [10, 20]);
+
+  assert.equal(singleMessages.length, 2);
+  assert.equal(broadcaster.pendingFrontendBroadcasts.size, 0);
+  assert.equal(broadcaster.frontendBroadcastTimer, null);
+});
+
+test('Agent WSS frontend batch queue stays idle without frontend subscribers', () => {
+  const broadcaster = makeBroadcaster([]);
+
+  broadcaster._queueFrontendBroadcastBatch([{
+    serverId: 'server-1',
+    samples: [{ ts: 1_000, data: { cpu: 10 } }]
+  }], 10_000);
+
+  assert.equal(broadcaster.pendingFrontendBroadcasts.size, 0);
+  assert.equal(broadcaster.frontendBroadcastTimer, null);
 });
 
 test('resource alert rule batches are capped at 20 rules', () => {
@@ -611,6 +1002,156 @@ test('resource alert batch evaluation returns results per rule', async () => {
   assert.deepEqual(byRule.get('cpu-rule').evaluatedServerIds, ['server-1']);
   assert.equal(byRule.get('ram-rule').alerts.length, 0);
   assert.deepEqual(byRule.get('ram-rule').evaluatedServerIds, ['server-1']);
+});
+
+test('resource alert evaluation supports tcp and udp connection counts', async () => {
+  const broadcaster = makeBroadcaster();
+  const now = Date.now();
+  const currentMinute = Math.floor(now / 60_000) * 60_000;
+  const samples = [];
+  for (let index = 4; index >= 0; index--) {
+    const ts = currentMinute - index * 60_000;
+    samples.push({
+      ts,
+      minuteTs: ts,
+      cpu: 10,
+      ram: 10,
+      disk: 10,
+      netIn: 0,
+      netOut: 0,
+      netTotal: 0,
+      tcpConn: 1200,
+      udpConn: 300
+    });
+  }
+  broadcaster.resourceAlertWindows.set('server-1', { samples });
+
+  const result = await broadcaster._evaluateResourceAlertRules([
+    {
+      ruleId: 'tcp-rule',
+      serverIds: ['server-1'],
+      mode: 'average',
+      windowMinutes: 5,
+      thresholds: { tcpConn: 1000 }
+    },
+    {
+      ruleId: 'udp-rule',
+      serverIds: ['server-1'],
+      mode: 'average',
+      windowMinutes: 5,
+      thresholds: { udpConn: 1000 }
+    }
+  ]);
+
+  const byRule = new Map(result.results.map(item => [item.ruleId, item]));
+  assert.equal(byRule.get('tcp-rule').alerts.length, 1);
+  assert.equal(byRule.get('tcp-rule').alerts[0].metrics[0].metric, 'tcpConn');
+  assert.equal(byRule.get('tcp-rule').alerts[0].metrics[0].triggerValue, 1200);
+  assert.equal(byRule.get('udp-rule').alerts.length, 0);
+  assert.deepEqual(byRule.get('udp-rule').evaluatedServerIds, ['server-1']);
+});
+
+test('resource alert evaluation skips nodes without connection count samples', async () => {
+  const broadcaster = makeBroadcaster();
+  const now = Date.now();
+  const currentMinute = Math.floor(now / 60_000) * 60_000;
+  const samples = [];
+  for (let index = 4; index >= 0; index--) {
+    const ts = currentMinute - index * 60_000;
+    samples.push({
+      ts,
+      minuteTs: ts,
+      cpu: 90,
+      ram: 10,
+      disk: 10,
+      netIn: 0,
+      netOut: 0,
+      netTotal: 0,
+      tcpConn: null,
+      udpConn: null
+    });
+  }
+  broadcaster.resourceAlertWindows.set('server-1', { samples });
+
+  const result = await broadcaster._evaluateResourceAlertRules([
+    {
+      ruleId: 'tcp-rule',
+      serverIds: ['server-1'],
+      mode: 'average',
+      windowMinutes: 5,
+      thresholds: { tcpConn: 1000 }
+    }
+  ]);
+
+  assert.equal(result.results[0].alerts.length, 0);
+  assert.deepEqual(result.results[0].evaluatedServerIds, []);
+});
+
+test('resource alert notification payloads group metrics by server and split long batches', () => {
+  const alertNodes = [];
+  alertNodes.push({
+    rule: { name: 'CPU Alert', intervalMinutes: '5' },
+    server: { name: 'shared-server' },
+    alert: {
+      mode: 'average',
+      metrics: [{ metric: 'cpu', mode: 'average', threshold: 1, current: 1.05, triggerValue: 1.05 }]
+    }
+  });
+  alertNodes.push({
+    rule: { name: 'RAM Alert', intervalMinutes: '5' },
+    server: { name: 'shared-server' },
+    alert: {
+      mode: 'average',
+      metrics: [{ metric: 'ram', mode: 'average', threshold: 1, current: 42.7, triggerValue: 42.7 }]
+    }
+  });
+  for (let index = 0; index < 180; index++) {
+    alertNodes.push({
+      rule: { name: 'RAM Alert', intervalMinutes: '5' },
+      server: { name: `ram-server-${String(index).padStart(2, '0')}` },
+      alert: {
+        mode: 'average',
+        metrics: [{ metric: 'ram', mode: 'average', threshold: 1, current: 80, triggerValue: 80 }]
+      }
+    });
+  }
+  alertNodes.push({
+    rule: { name: 'CPU Alert', intervalMinutes: '5' },
+    server: { name: 'cpu-server' },
+    alert: {
+      mode: 'average',
+      metrics: [{ metric: 'cpu', mode: 'average', threshold: 1, current: 90, triggerValue: 90 }]
+    }
+  });
+
+  const payloads = buildResourceAlertNotificationPayloads(alertNodes, [], '2026/08/20 12:00:00');
+
+  assert.equal(payloads.length > 1, true);
+  assert.equal(payloads.some(payload => payload.msg.includes('shared-server  CPU 1.05%  RAM 42.7%')), true);
+  assert.equal(payloads.some(payload => payload.msg.includes('cpu-server  CPU 90.0%')), true);
+  assert.equal(payloads.every(payload => payload.msg.length <= 3200), true);
+});
+
+test('legacy default notification template normalizes to concise default', () => {
+  const legacy = '{{emoji}}【CF Server Monitor】{{event}}\n服务器: {{client}}\n详情:\n{{message}}\n时间: {{time}}';
+  const previousConcise = '{{emoji}}【CF Server Monitor】{{event}}\n\n{{message}}\n\n时间: {{time}}';
+  assert.equal(normalizeNotificationTemplate(legacy), DEFAULT_NOTIFICATION_TEMPLATE);
+  assert.equal(normalizeNotificationTemplate(previousConcise), DEFAULT_NOTIFICATION_TEMPLATE);
+  assert.equal(DEFAULT_NOTIFICATION_TEMPLATE.includes('服务器:'), false);
+  assert.equal(DEFAULT_NOTIFICATION_TEMPLATE.includes('时间:'), false);
+  assert.equal(DEFAULT_NOTIFICATION_TEMPLATE.includes('{{message}}'), true);
+});
+
+test('resource alert rule ids remain unique when duplicate ids are already max length', () => {
+  const id = 'a'.repeat(64);
+  const rules = normalizeResourceAlertRules([
+    { id, metric: 'cpu', threshold: 80, servers: ['server-1'], intervalMinutes: 5 },
+    { id, metric: 'ram', threshold: 80, servers: ['server-1'], intervalMinutes: 5 }
+  ]);
+
+  assert.equal(rules.length, 2);
+  assert.notEqual(rules[0].id, rules[1].id);
+  assert.equal(rules.every(rule => rule.id.length <= 64), true);
 });
 
 test('resource alert cache accepts payload samples from WSS broadcasts', async () => {
@@ -800,6 +1341,60 @@ test('WSS history persistence carries pending history aggregates into next D1 wr
       ),
       false
     );
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('WSS history persistence 在探针未上报 IP 时用握手来源 IP 按地址族补位', async () => {
+  const savedRows = [];
+  const db = {
+    prepare() {
+      return {
+        bind(...args) {
+          return {
+            async run() {
+              savedRows.push(args);
+              return { meta: { changes: 1 } };
+            }
+          };
+        }
+      };
+    }
+  };
+  const broadcaster = makeBroadcaster([], { DB: db });
+  const originalNow = Date.now;
+  const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+  let attachment = {
+    reportIntervalMs: 60_000,
+    lastD1WriteTs: now - 61_000,
+    clientIp: '2001:db8::1'
+  };
+  const ws = {
+    deserializeAttachment() {
+      return attachment;
+    },
+    serializeAttachment(value) {
+      attachment = value;
+    }
+  };
+
+  try {
+    Date.now = () => now;
+    const result = await broadcaster._persistAgentHistoryIfDue(ws, attachment, {
+      serverId: 'server-1',
+      historyPartitionId: 42,
+      metrics: { cpu: 10, ip_v4: '0', ip_v6: '0' },
+      regionCode: 'US',
+      timestamp: now,
+      agentVersion: 'test',
+      reportIntervalMs: 60_000
+    });
+
+    assert.equal(result.persisted, true);
+    const row = savedRows[0];
+    assert.equal(row[HISTORY_INSERT_COLUMNS.indexOf('ip_v4')], '0');
+    assert.equal(row[HISTORY_INSERT_COLUMNS.indexOf('ip_v6')], '2001:db8::1');
   } finally {
     Date.now = originalNow;
   }

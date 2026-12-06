@@ -1,19 +1,26 @@
-import { http, isAdminLoggedIn } from './http'
+import { http } from './http'
 import { getApiBases, getWsBase, hasMultipleApiBases, getTitle } from './config'
-import { DEFAULT_SITE_TITLE } from './constants'
+import { DEFAULT_SITE_TITLE, FRONTEND_WS_TIMEOUT_MINUTES_MAX, LATENCY_WINDOW, STORAGE } from './constants'
 import { ref } from 'vue'
 import { normalizeTimestamp } from './time.js'
 import { TIME } from './constants'
 import { resolveDisplayMode } from './displayMode.js'
 
-export { getApiBases, getWsBase }
-
 export const VERSION = ref('')
 export const LAST_WORKERS_VERSION = ref('')
 export const LAST_AGENT_VERSION = ref('')
 
+export const normalizeLiveSocketTimeoutMinutes = (value) => {
+  const minutes = Number(value)
+  return Number.isInteger(minutes) && minutes >= 0 && minutes <= FRONTEND_WS_TIMEOUT_MINUTES_MAX
+    ? minutes
+    : 0
+}
+
 export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverIds = []) => {
-  const { onUpdate, onStatus, onMessage } = handlers
+  const { onUpdate, onStatus, onMessage, onTimeout } = handlers
+  const timeoutMinutes = normalizeLiveSocketTimeoutMinutes(handlers.timeoutMinutes)
+  const maxConnectionDurationMs = timeoutMinutes * 60 * 1000
   const shouldReplay = handlers.replay !== false
   const scope = (subscribe || 'all').toLowerCase()
   let ws = null
@@ -21,6 +28,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
   let reconnectTimer = null
   let reconnectDelay = TIME.RECONNECT_INITIAL_DELAY_MS
   let reconnectAttempts = 0
+  let connectionLifetimeTimer = null
   const MAX_REPLAY_DELAY = 120000
   let isConnected = false
   const replayTimers = new Set()
@@ -41,7 +49,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
 
   const getJwtToken = () => {
     try {
-      return localStorage.getItem('jwt_token') || ''
+      return localStorage.getItem(STORAGE.JWT_TOKEN) || ''
     } catch (_) {
       return ''
     }
@@ -62,6 +70,12 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
   const clearReplayTimers = () => {
     replayTimers.forEach(timer => clearTimeout(timer))
     replayTimers.clear()
+  }
+
+  const clearConnectionLifetimeTimer = () => {
+    if (!connectionLifetimeTimer) return
+    clearTimeout(connectionLifetimeTimer)
+    connectionLifetimeTimer = null
   }
 
   const normalizeReplayTimestamp = (value, fallback = Date.now()) => {
@@ -130,6 +144,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
 
   const connect = () => {
     manualClose = false
+    let socket = null
     try {
       const url = new URL(`${getWsBaseByIndex(apiIndex)}/api/ws`)
       url.searchParams.set('subscribe', scope)
@@ -137,26 +152,45 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
       if (token && !isSameHostWebSocket(url)) {
         url.searchParams.set('token', token)
       }
-      ws = new WebSocket(url.toString())
+      socket = new WebSocket(url.toString())
+      ws = socket
     } catch (e) {
       setStatus(false, 'WebSocket not supported')
       return
     }
 
-    ws.addEventListener('open', () => {
+    socket.addEventListener('open', () => {
+      if (socket !== ws || manualClose) {
+        try { socket.close() } catch (_) {}
+        return
+      }
       reconnectDelay = TIME.RECONNECT_INITIAL_DELAY_MS
       reconnectAttempts = 0
       try {
-        ws.send(JSON.stringify({
+        socket.send(JSON.stringify({
           type: 'subscribe',
           scope,
           ids: Array.isArray(serverIds) ? serverIds : []
         }))
       } catch (_) {}
       setStatus(true, 'connected')
+
+      clearConnectionLifetimeTimer()
+      if (maxConnectionDurationMs === 0) return
+      connectionLifetimeTimer = setTimeout(() => {
+        if (socket !== ws) return
+        connectionLifetimeTimer = null
+        manualClose = true
+        clearReplayTimers()
+        try { socket.close(1000, 'connection lifetime exceeded') } catch (_) {}
+        if (typeof onTimeout === 'function') {
+          onTimeout({ durationMs: maxConnectionDurationMs })
+        }
+      }, maxConnectionDurationMs)
     })
 
-    ws.addEventListener('message', (event) => {
+    socket.addEventListener('message', (event) => {
+      if (socket !== ws) return
       let msg = null
       try {
         msg = typeof event.data === 'string' ? JSON.parse(event.data) : null
@@ -169,14 +203,18 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
       if (typeof onMessage === 'function') onMessage(msg)
     })
 
-    ws.addEventListener('close', () => {
-      setStatus(false, 'disconnected')
+    socket.addEventListener('close', (event) => {
+      if (socket !== ws) return
+      ws = null
+      clearConnectionLifetimeTimer()
+      setStatus(false, event.reason || 'disconnected')
       scheduleReconnect()
     })
 
-    ws.addEventListener('error', () => {
+    socket.addEventListener('error', () => {
+      if (socket !== ws) return
       setStatus(false, 'error')
-      try { ws.close() } catch (_) {}
+      try { socket.close() } catch (_) {}
     })
   }
 
@@ -204,15 +242,19 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
       manualClose = true
       reconnectAttempts = TIME.MAX_RECONNECT_ATTEMPTS
       clearReplayTimers()
+      clearConnectionLifetimeTimer()
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
       if (ws) { try { ws.close() } catch (_) {} ws = null }
+      setStatus(false, 'disconnected')
     },
     reconnect() {
       manualClose = false
       reconnectAttempts = 0
       clearReplayTimers()
+      clearConnectionLifetimeTimer()
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
       if (ws) { try { ws.close() } catch (_) {} ws = null }
+      setStatus(false, 'reconnecting')
       connect()
     },
     get isConnected() {
@@ -242,12 +284,6 @@ export const isServerOnline = (server, now = Date.now()) => {
   return lastUpdated && (now - lastUpdated) < TIME.ONLINE_THRESHOLD_MS
 }
 
-export const fetchServers = async () => {
-  const result = await http.get('/api/servers')
-  if (result.error) return null
-  return result.data
-}
-
 export const fetchServersAll = async () => {
   const results = await http.getAll('/api/servers')
   const multiSite = hasMultipleApiBases()
@@ -272,9 +308,13 @@ const createEmptyMergedData = () => ({
     show_price: true,
     show_expire: true,
     show_tf: true,
-    show_time: true,
+    show_three_net_details: true,
     display_mode: 'bar',
-    site_title: DEFAULT_SITE_TITLE
+    site_title: DEFAULT_SITE_TITLE,
+    latency_window: {
+      points: LATENCY_WINDOW.POINTS,
+      hours: LATENCY_WINDOW.HOURS
+    }
   }
 })
 
@@ -316,9 +356,10 @@ const mergeSiteResult = (mergedData, { data, error, baseUrl }, multiSite, localT
       show_price: data.sysConfig.show_price ?? mergedData.sysConfig.show_price,
       show_expire: data.sysConfig.show_expire ?? mergedData.sysConfig.show_expire,
       show_tf: data.sysConfig.show_tf ?? mergedData.sysConfig.show_tf,
-      show_time: data.sysConfig.show_time ?? mergedData.sysConfig.show_time,
+      show_three_net_details: data.sysConfig.show_three_net_details ?? mergedData.sysConfig.show_three_net_details,
       display_mode: resolveDisplayMode(data.sysConfig, mergedData.sysConfig.display_mode),
-      site_title: multiSite ? localTitle : mergedData.sysConfig.site_title
+      site_title: multiSite ? localTitle : mergedData.sysConfig.site_title,
+      latency_window: data.sysConfig.latency_window ?? mergedData.sysConfig.latency_window
     }
   }
 }
@@ -366,18 +407,18 @@ export const adminApi = async (data, apiIndex = 0) => {
 
 export const login = async (username, password, turnstileToken = '', apiIndex = 0) => {
   if (turnstileToken) {
-    localStorage.setItem('turnstile_token', turnstileToken)
+    localStorage.setItem(STORAGE.TURNSTILE_TOKEN, turnstileToken)
   }
   const result = await http.postByIndex('/admin/api', { action: 'login', username, password }, apiIndex, { autoRedirect: false })
   
   if (!result.error && result.data && result.data.token) {
-    localStorage.setItem('jwt_token', result.data.token)
+    localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
   }
   return result
 }
 
 export const logout = () => {
-  localStorage.removeItem('jwt_token')
+  localStorage.removeItem(STORAGE.JWT_TOKEN)
 }
 
 export const fetchConfig = async (apiIndex = 0) => {
@@ -412,5 +453,3 @@ export const clearHistory = async (apiIndex = 0) => {
   }
   return result.data
 }
-
-export { isAdminLoggedIn }

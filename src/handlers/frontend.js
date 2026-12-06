@@ -1,15 +1,19 @@
-import { loadSettings, DEFAULT_SITE_TITLE } from '../utils/settings.js';
+import { loadSettings } from '../utils/settings.js';
+import {
+  DEFAULT_SITE_TITLE,
+  THEME_ASSET_CACHE_TTL_SECONDS,
+  THEME_COMMIT_CACHE_TTL_SECONDS
+} from '../utils/config.js';
 import {
   parseCspOrigins,
   buildApiDomainsWithWs,
   buildCspHeader,
   buildBackgroundStyle,
-  stripCspMeta
+  stripCspMeta,
+  injectApiBase
 } from '../utils/csp.js';
 import { checkAuth } from '../middleware/auth.js';
 
-const THEME_CACHE_TTL = 3600;
-const THEME_COMMIT_CACHE_TTL = 86400;
 const IMMUTABLE_ASSET_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const PREVIEW_COOKIE = 'cfsm_theme_preview';
 const PREVIEW_AUTH_COOKIE = 'cfsm_theme_preview_auth';
@@ -24,7 +28,7 @@ async function loadFrontendFiles(env) {
 
     if (env.ASSETS) {
       try {
-        const mainFiles = ['dashboard.html', 'style.css'];
+        const mainFiles = ['dashboard.html'];
         for (const filename of mainFiles) {
           try {
             const res = await env.ASSETS.fetch(new Request(`http://static/${filename}`));
@@ -76,21 +80,59 @@ function injectFavicon(html, favicon) {
   const value = String(favicon || '').trim();
   if (!value) return html;
 
-  const withoutExistingIcons = html.replace(/<link\b(?=[^>]*\brel=["'][^"']*(?:shortcut\s+icon|icon)[^"']*["'])[^>]*>\s*/gi, '');
   const safeFavicon = escapeHtml(value);
-  return insertBeforeHeadClose(withoutExistingIcons, `<link rel="icon" href="${safeFavicon}">`);
+  // iOS 添加到主屏幕只认 apple-touch-icon，且不支持 ico/svg，因此复用同一地址（应为 png）。
+  const iconTag = `<link rel="icon" href="${safeFavicon}">`;
+  const appleTouchIconTag = `<link rel="apple-touch-icon" href="${safeFavicon}">`;
+
+  let hasIcon = false;
+  let hasAppleTouchIcon = false;
+
+  // 默认 index.html 自带 icon / apple-touch-icon 标签时就地替换；主题缺失对应标签时再补插到 </head> 前。
+  let result = html.replace(/<link\b[^>]*>/gi, (tag) => {
+    const relMatch = tag.match(/(?:^|\s)rel\s*=\s*["']([^"']*)["']/i);
+    if (!relMatch) return tag;
+
+    const rel = relMatch[1].trim().toLowerCase().replace(/\s+/g, ' ');
+    if (rel === 'icon' || rel === 'shortcut icon') {
+      if (hasIcon) return '';
+      hasIcon = true;
+      return iconTag;
+    }
+    if (rel === 'apple-touch-icon' || rel === 'apple-touch-icon-precomposed') {
+      if (hasAppleTouchIcon) return '';
+      hasAppleTouchIcon = true;
+      return appleTouchIconTag;
+    }
+    return tag;
+  });
+
+  const missing = [];
+  if (!hasIcon) missing.push(iconTag);
+  if (!hasAppleTouchIcon) missing.push(appleTouchIconTag);
+  return missing.length ? insertBeforeHeadClose(result, missing.join('\n')) : result;
 }
 
-function injectAppearanceSettings(html, settings) {
+function getEnvApiBases(env) {
+  return parseCspOrigins(env?.API_BASE || '');
+}
+
+function injectAppearanceSettings(html, settings, env = {}) {
   let modifiedHtml = stripCspMeta(html);
 
   modifiedHtml = injectTitle(modifiedHtml, settings.site_title || DEFAULT_SITE_TITLE);
   modifiedHtml = injectFavicon(modifiedHtml, settings.favicon);
 
+  const envApiBases = getEnvApiBases(env);
+  modifiedHtml = injectApiBase(modifiedHtml, envApiBases);
+
   const cspStatic = settings.csp_static || '';
   const cspApi = settings.csp_api || '';
   const staticDomains = parseCspOrigins(cspStatic);
-  const rawApiDomains = parseCspOrigins(cspApi);
+  const rawApiDomains = [
+    ...envApiBases,
+    ...parseCspOrigins(cspApi)
+  ];
   const apiDomains = buildApiDomainsWithWs(rawApiDomains);
   const csp = buildCspHeader({ staticDomains, apiDomains });
 
@@ -106,8 +148,8 @@ function injectAppearanceSettings(html, settings) {
     }
   }
 
-  if (settings.custom_bg) {
-    modifiedHtml = insertBeforeHeadClose(modifiedHtml, buildBackgroundStyle(settings.custom_bg));
+  if (settings.custom_bg || settings.custom_bg_mobile) {
+    modifiedHtml = insertBeforeHeadClose(modifiedHtml, buildBackgroundStyle(settings.custom_bg, settings.custom_bg_mobile));
   }
 
   return {
@@ -192,14 +234,14 @@ function isCommitRef(ref) {
 }
 
 function getThemeWorkerCacheTtl(parsedTheme) {
-  return isCommitRef(parsedTheme.ref) ? THEME_COMMIT_CACHE_TTL : THEME_CACHE_TTL;
+  return isCommitRef(parsedTheme.ref) ? THEME_COMMIT_CACHE_TTL_SECONDS : THEME_ASSET_CACHE_TTL_SECONDS;
 }
 
 function getThemeAssetBrowserCacheControl(parsedTheme) {
   if (isCommitRef(parsedTheme.ref)) {
     return IMMUTABLE_ASSET_CACHE_CONTROL;
   }
-  return `public, max-age=${THEME_CACHE_TTL}`;
+  return `public, max-age=${THEME_ASSET_CACHE_TTL_SECONDS}`;
 }
 
 function getCookie(request, name) {
@@ -225,7 +267,7 @@ function getPreviewThemeUrlFromCookie(request) {
 
 function buildPreviewCookie(request, themeUrl) {
   const secure = new URL(request.url).protocol === 'https:' ? '; Secure' : '';
-  return `${PREVIEW_COOKIE}=${encodeURIComponent(themeUrl)}; Max-Age=${THEME_CACHE_TTL}; Path=/; SameSite=Lax${secure}`;
+  return `${PREVIEW_COOKIE}=${encodeURIComponent(themeUrl)}; Max-Age=${THEME_ASSET_CACHE_TTL_SECONDS}; Path=/; SameSite=Lax${secure}`;
 }
 
 function buildClearPreviewCookie(request) {
@@ -292,7 +334,7 @@ function stripBrowserCacheHeaders(response) {
   });
 }
 
-async function fetchWithCache(rawUrl, contentType, workerCacheUrl, workerCacheTtl = THEME_CACHE_TTL) {
+async function fetchWithCache(rawUrl, contentType, workerCacheUrl, workerCacheTtl = THEME_ASSET_CACHE_TTL_SECONDS) {
   const cacheKey = new Request(workerCacheUrl || rawUrl, { method: 'GET' });
   const cache = typeof caches !== 'undefined' ? caches.default : null;
 
@@ -385,8 +427,8 @@ async function loadThemeIndex(themeUrl) {
   return normalizeThemeAssetUrls(await response.text());
 }
 
-function buildHtmlResponse(html, settings, request, previewThemeUrl = '') {
-  const rendered = injectAppearanceSettings(html, settings);
+function buildHtmlResponse(html, settings, request, env = {}, previewThemeUrl = '') {
+  const rendered = injectAppearanceSettings(html, settings, env);
   const headers = new Headers({
     'Content-Type': 'text/html;charset=UTF-8',
     'X-Content-Type-Options': 'nosniff',
@@ -485,7 +527,7 @@ export async function serveFrontend(request, env, settings = null) {
   if (!shouldUseBuiltinFrontend(path) && effectiveThemeUrl) {
     const themeHtml = await loadThemeIndex(effectiveThemeUrl);
     if (themeHtml) {
-      return buildHtmlResponse(themeHtml, settings, request, previewThemeUrl);
+      return buildHtmlResponse(themeHtml, settings, request, env, previewThemeUrl);
     }
     return buildThemeIndexErrorResponse();
   }
@@ -494,7 +536,7 @@ export async function serveFrontend(request, env, settings = null) {
   const html = files['dashboard.html'];
 
   if (html) {
-    return buildHtmlResponse(html, settings, request);
+    return buildHtmlResponse(html, settings, request, env);
   }
 
   return new Response('Frontend not available. Please build the frontend first with `npm run build:frontend`.', {

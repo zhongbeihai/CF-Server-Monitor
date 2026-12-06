@@ -1,34 +1,48 @@
-<template>
+﻿<template>
   <div id="tab-servers" class="tab-content" :class="{ active: activeTab === 'servers' }">
     <div class="alert alert-info alert-stack">
       <div class="alert-line">
-        <span class="alert-icon">[i]</span>
-        <span>{{ trans.clickToCopy }} <strong>📋</strong> {{ trans.installCommand }}</span>
+        <span>{{ trans.installCommand }}</span>
+        <HelpTooltip>
+          <span>{{ trans.clickToCopy }} <strong>📋</strong> {{ trans.installCommand }}</span>
+        </HelpTooltip>
       </div>
     </div>
 
     <div class="toolbar">
       <input type="text" v-model="newServerName" class="toolbar-input" :placeholder="'> ' + trans.serverName + '...'">
       <div class="toolbar-select-wrapper">
-        <input type="text" v-model="newServerGroup" list="group-list" class="toolbar-select" :placeholder="trans.default || 'Default'">
-        <datalist id="group-list">
-          <option v-for="group in groups" :key="group" :value="group"></option>
-        </datalist>
-        <button v-if="newServerGroup" @click="newServerGroup = ''" class="toolbar-select-clear" title="Clear">✕</button>
+        <select v-model="selectedServerGroup" class="toolbar-select">
+          <option v-for="group in serverGroupOptions" :key="group.value" :value="group.value">{{ group.label }}</option>
+          <option :value="CUSTOM_SERVER_GROUP_VALUE">{{ trans.custom || 'Custom' }}</option>
+        </select>
+        <input
+          v-if="showCustomServerGroup"
+          type="text"
+          v-model="newServerGroup"
+          class="toolbar-select toolbar-custom-input"
+          :placeholder="trans.default || 'Default'"
+        >
+        <button v-if="newServerGroup" @click="newServerGroup = ''" class="toolbar-select-clear" aria-label="Clear">✕</button>
       </div>
       <button @click="$emit('add-server')" class="btn btn-primary">+ {{ trans.addServer }}</button>
+      <button @click="$emit('auto-discovery-cmd')" class="btn">🤖 {{ trans.autoAdd }}</button>
     </div>
 
     <div class="batch-actions">
+      <button @click="$emit('batch-edit')" class="btn btn-blue" :disabled="selectedServers.length === 0">✏️ {{ trans.batchEdit }}</button>
       <button @click="$emit('batch-delete')" class="btn btn-red">🗑 {{ trans.batchDelete }}</button>
       <button @click="$emit('toggle-select-all')" class="btn">☐ {{ trans.toggleAll }}</button>
+      <button @click="$emit('refresh-cache')" class="btn" :disabled="cacheRefreshing">{{ cacheRefreshing ? '⏳' : '🔄' }} {{ trans.refreshCache }}</button>
     </div>
 
     <div class="table-wrapper">
       <table class="terminal-table">
         <thead>
           <tr>
-            <th class="table-center-cell col-width-35">↕️</th>
+            <th class="table-center-cell col-width-35">
+              <HelpTooltip :text="trans.dragSort" />
+            </th>
             <th class="col-width-30"><input type="checkbox" id="select-all" @change="$emit('select-all', $event)" class="checkbox-accent-green"></th>
             <th>{{ trans.hostname.toUpperCase() }}</th>
             <th>IP</th>
@@ -56,7 +70,7 @@
           >
             <td
               class="drag-handle table-center-cell"
-              :title="trans.dragSort"
+              :aria-label="trans.dragSort"
               draggable="false"
               @pointerdown="handlePointerDown($event, server.id)"
               @pointermove="handlePointerMove"
@@ -75,15 +89,9 @@
                   <OsIcon :os="server.os" />
                 </span>
                 <a
-                  v-if="themeUrl"
-                  :href="getPublicServerHref(server)"
+                  :href="getServerDetailHref(server)"
                   class="server-name-link"
                 >{{ server.name }}</a>
-                <router-link
-                  v-else
-                  :to="getDefaultServerRoute(server)"
-                  class="server-name-link"
-                >{{ server.name }}</router-link>
               </div>
             </td>
             <td>
@@ -96,7 +104,7 @@
                   :key="ipItem.copyField"
                   class="server-ip-line"
                   :class="{ 'spec-copied': isSpecCopied(server, ipItem.copyField) }"
-                  @dblclick.stop="emitCopySpec(server, ipItem.copyField, ipItem.address)"
+                  @click.stop="emitCopySpec(server, ipItem.copyField, ipItem.address)"
                 >
                   <span class="server-ip-value">{{ ipItem.address }}</span>
                 </span>
@@ -114,36 +122,34 @@
               <span
                 class="note-text"
                 :class="{ 'note-copied': copiedNoteServerId === server.id }"
-                @dblclick.stop="$emit('copy-note', server)"
+                @click.stop="$emit('copy-note', server)"
               >{{ server.note || '-' }}</span>
             </td>
             <td>
               <span
                 class="spec-text"
                 :class="{ 'spec-copied': isSpecCopied(server, 'price') }"
-                @dblclick.stop="emitCopySpec(server, 'price', formatServerPrice(server))"
+                @click.stop="emitCopySpec(server, 'price', formatServerPrice(server))"
               >{{ formatServerPrice(server) }}</span>
             </td>
             <td><span class="date-text">{{ server.expire_date || '-' }}</span></td>
             <td>
               <span
-                class="spec-text"
-                :class="{ 'spec-copied': isSpecCopied(server, 'auto_renewal') }"
-                @dblclick.stop="emitCopySpec(server, 'auto_renewal', isServerAutoRenewal(server) ? trans.enabled : trans.disabled)"
+                class="renewal-text"
               >{{ isServerAutoRenewal(server) ? trans.enabled : trans.disabled }}</span>
             </td>
             <td>
               <span
                 class="spec-text"
                 :class="{ 'spec-copied': isSpecCopied(server, 'traffic_limit') }"
-                @dblclick.stop="emitCopySpec(server, 'traffic_limit', server.traffic_limit ? formatBytes(server.traffic_limit * 1024 * 1024 * 1024) : '')"
+                @click.stop="emitCopySpec(server, 'traffic_limit', server.traffic_limit ? formatBytes(server.traffic_limit * 1024 * 1024 * 1024) : '')"
               >{{ server.traffic_limit ? formatBytes(server.traffic_limit * 1024 * 1024 * 1024) : '-' }}</span>
             </td>
             <td>
               <span
                 class="spec-text"
                 :class="[getAgentVersionClass(server.agent_version), { 'spec-copied': isSpecCopied(server, 'agent_version') }]"
-                @dblclick.stop="emitCopySpec(server, 'agent_version', server.agent_version)"
+                @click.stop="emitCopySpec(server, 'agent_version', server.agent_version)"
               >{{ server.agent_version || '●' }}</span>
             </td>
             <td>
@@ -152,9 +158,9 @@
             <td>
               <div class="action-group">
                 <div class="action-btns">
-                  <button @click="$emit('copy-cmd', server.id)" class="btn btn-icon btn-green" :title="trans.copy">{{ copiedServerId === server.id ? '✅' : '📋' }}</button>
-                  <button @click="$emit('edit', server)" class="btn btn-icon btn-blue" :title="trans.edit">✏️</button>
-                  <button @click="$emit('delete', server.id)" class="btn btn-icon btn-red" :title="trans.delete">🗑️</button>
+                  <button @click="$emit('copy-cmd', server.id)" class="btn btn-icon btn-green" :aria-label="trans.copy">{{ copiedServerId === server.id ? '✅' : '📋' }}</button>
+                  <button @click="$emit('edit', server)" class="btn btn-icon btn-blue" :aria-label="trans.edit">✏️</button>
+                  <button @click="$emit('delete', server.id)" class="btn btn-icon btn-red" :aria-label="trans.delete">🗑️</button>
                 </div>
               </div>
             </td>
@@ -166,12 +172,13 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { getFlagRegionCode, formatBytes } from '../../../utils/api'
 import { getPublicAssetUrl } from '../../../utils/config'
 import { currentLang } from '../../../utils/i18n'
-import { detectBillingCycle, detectCurrencySymbol, getBillingCycleOption, isEnabledFlag, isFreePrice, normalizeCurrency, normalizePrice } from '../../../utils/server.js'
+import { detectBillingCycle, detectCurrencySymbol, getBillingCycleOption, getLocalizedOptionField, isEnabledFlag, isFreePrice, normalizeCurrency, normalizePrice } from '../../../utils/server.js'
 import OsIcon from '../../../components/OsIcon.vue'
+import HelpTooltip from '../../../components/HelpTooltip.vue'
 
 const props = defineProps({
   trans: { type: Object, required: true },
@@ -180,8 +187,8 @@ const props = defineProps({
   groups: { type: Array, default: () => ['Default'] },
   activeTab: { type: String, default: 'servers' },
   selectedApiIndex: { type: Number, default: 0 },
-  themeUrl: { type: String, default: '' },
   latestAgentVersion: { type: String, default: '' },
+  cacheRefreshing: { type: Boolean, default: false },
   copiedServerId: { type: [String, Number], default: null },
   copiedNoteServerId: { type: [String, Number], default: null },
   copiedSpecKey: { type: String, default: null }
@@ -191,13 +198,62 @@ const newServerName = defineModel('newServerName', { type: String, default: '' }
 const newServerGroup = defineModel('newServerGroup', { type: String, default: '' })
 
 const emit = defineEmits([
-  'add-server', 'batch-delete', 'toggle-select-all', 'select-all',
+  'add-server', 'auto-discovery-cmd', 'batch-edit', 'batch-delete', 'toggle-select-all', 'refresh-cache', 'select-all',
   'drag-start', 'drop', 'toggle-server', 'copy-note',
   'copy-spec', 'copy-cmd', 'edit', 'delete'
 ])
 
 const POINTER_DRAG_THRESHOLD = 6
+const CUSTOM_SERVER_GROUP_VALUE = '__custom__'
 let pointerDragState = null
+
+const serverGroupOptions = computed(() => {
+  const defaultLabel = props.trans.default || 'Default'
+  const seen = new Set(['', defaultLabel])
+  const options = [{ value: '', label: defaultLabel }]
+  for (const group of props.groups) {
+    const value = String(group || '').trim()
+    if (!value || seen.has(value)) continue
+    seen.add(value)
+    options.push({ value, label: value })
+  }
+  return options
+})
+
+const manualCustomServerGroup = ref(false)
+const isKnownServerGroup = (value) => serverGroupOptions.value.some(group => group.value === String(value || '').trim())
+
+const selectedServerGroup = computed({
+  get: () => {
+    const currentGroup = String(newServerGroup.value || '').trim()
+    if (manualCustomServerGroup.value || (!isKnownServerGroup(currentGroup) && currentGroup)) {
+      return CUSTOM_SERVER_GROUP_VALUE
+    }
+    return currentGroup
+  },
+  set: (value) => {
+    if (value === CUSTOM_SERVER_GROUP_VALUE) {
+      manualCustomServerGroup.value = true
+      if (isKnownServerGroup(newServerGroup.value)) {
+        newServerGroup.value = ''
+      }
+      return
+    }
+    manualCustomServerGroup.value = false
+    newServerGroup.value = value
+  }
+})
+
+const showCustomServerGroup = computed(() => selectedServerGroup.value === CUSTOM_SERVER_GROUP_VALUE)
+
+watch(
+  newServerGroup,
+  (value) => {
+    if (!String(value || '').trim() || isKnownServerGroup(value)) {
+      manualCustomServerGroup.value = false
+    }
+  }
+)
 
 const emitDragStart = (event, serverId) => {
   emit('drag-start', event, serverId)
@@ -404,7 +460,7 @@ const formatServerPrice = (server) => {
   if (isFreePrice(price)) return props.trans.free
   const currency = normalizeCurrency(server.currency || detectCurrencySymbol(server.price))
   const option = getBillingCycleOption(detectBillingCycle(server.price) || server.billing_cycle)
-  const cycleLabel = currentLang.value === 'zh' ? option.shortLabelZh : option.shortLabelEn
+  const cycleLabel = getLocalizedOptionField(option, 'shortLabel', currentLang.value)
   return `${currency}${trimDisplayPrice(price)}/${cycleLabel}`
 }
 const isServerAutoRenewal = (server) => isEnabledFlag(server.auto_renewal)
@@ -415,6 +471,6 @@ const getAgentVersionClass = (version) => {
   return normalizeVersion(version) === latest ? 'text-green' : 'text-red'
 }
 const getServerQuery = () => props.selectedApiIndex ? `?apiIndex=${props.selectedApiIndex}` : ''
-const getDefaultServerRoute = (server) => `/server/${server.id}${getServerQuery()}`
-const getPublicServerHref = (server) => `/#/server/${encodeURIComponent(server.id)}${getServerQuery()}`
+// 详情页是公开页面，走域名根路径入口 /#/server/:id
+const getServerDetailHref = (server) => `/#/server/${encodeURIComponent(server.id)}${getServerQuery()}`
 </script>

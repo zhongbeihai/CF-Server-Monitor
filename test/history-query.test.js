@@ -20,12 +20,10 @@ test('long-history point settings only accept supported values', () => {
   assert.equal(normalizeLongHistoryPoints(undefined), String(DEFAULT_LONG_HISTORY_POINTS));
 });
 
-test('sparse sampling is limited to long id-range queries', () => {
-  assert.equal(shouldUseSparseHistorySampling(1, true, false, false), false);
-  assert.equal(shouldUseSparseHistorySampling(6, true, false, false), true);
-  assert.equal(shouldUseSparseHistorySampling(6, false, false, false), false);
-  assert.equal(shouldUseSparseHistorySampling(168, true, true, false), false);
-  assert.equal(shouldUseSparseHistorySampling(168, true, true, true), true);
+test('sparse sampling is limited to long queries', () => {
+  assert.equal(shouldUseSparseHistorySampling(1), false);
+  assert.equal(shouldUseSparseHistorySampling(6), true);
+  assert.equal(shouldUseSparseHistorySampling(168), true);
 });
 
 test('single-table sparse query uses bounded primary-key seeks', () => {
@@ -54,6 +52,22 @@ test('single-table sparse query uses bounded primary-key seeks', () => {
     50_000_000_000_000,
     50_000_000_000_000
   ]);
+});
+
+test('sparse query can select the latest row inside each range', () => {
+  const query = buildSparseHistoryQuery({
+    columns: 'ping_ct',
+    queryStart: 1_000,
+    firstRangeEnd: 2_000,
+    queryEnd: 10_000,
+    intervalMs: 1_000,
+    idPrefix: 50_000_000_000_000,
+    oldTableExists: false,
+    tableBoundary: 0,
+    sampleOrder: 'DESC'
+  });
+
+  assert.match(query.sql, /ORDER BY id DESC\s+LIMIT 1/);
 });
 
 test('cross-week sparse query falls back from the old table to the current table', () => {
